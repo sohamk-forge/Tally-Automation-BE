@@ -62,7 +62,8 @@ const HEADER_ALIASES = {
   date: [
     "date", "txn date", "transaction date", "tran date",
     "transaction dt", "value date", "value dt",
-    "txn posted date"   // ICICI (newer export) — fallback after Value Date
+    "txn posted date",  // ICICI (newer export) — fallback after Value Date
+    "transaction posted date"   // ICICI DetailedStatement.xlsx export
   ],
   narration: [
     "narration", "description", "particulars",
@@ -73,17 +74,17 @@ const HEADER_ALIASES = {
     "ref no", "ref no.", "cheque number", "chqno", "cheque no",
     "cheque no.",       // IDFC First: "Cheque No." (with trailing period)
     "chq /ref no.",     // Kotak Mahindra: "Chq /Ref No."
-    "cheque. no./ref. no."  // ICICI "Detailed Statement" export
+    "cheque. no./ref. no."   // ICICI DetailedStatement.xlsx export
   ],
   withdrawal: [
     "withdrawal amt.", "withdrawal amt", "debit", "dr",
     "withdrawal amount(inr)", "withdrawal amount",
-    "withdrawal amt (inr)"   // ICICI "Detailed Statement" export
+    "withdrawal amt (inr)"   // ICICI DetailedStatement.xlsx export
   ],
   deposit: [
     "deposit amt.", "deposit amt", "credit", "cr",
     "deposit amount(inr)", "deposit amount",
-    "deposit amt (inr)"      // ICICI "Detailed Statement" export
+    "deposit amt (inr)"   // ICICI DetailedStatement.xlsx export
   ],
   balance: [
     "closing balance", "balance", "balance(inr)", "bal",
@@ -139,33 +140,31 @@ function pickField(normRow, aliasListKey) {
   return null;
 }
 
+// A real header row has several column names in it (date, withdrawal,
+// deposit, ...). A single cell that merely equals an alias elsewhere in the
+// account-details block (e.g. ICICI's "Transaction type: DR" search-filter
+// line, where "DR" equals the withdrawal alias "dr") must not be taken as
+// the header. So prefer the first row with TWO or more detector matches and
+// only fall back to the first single-match row when no such row exists
+// (keeps exports that expose just one recognised header name working).
 function findHeaderRowIndex(sheet) {
   const range = xlsx.utils.decode_range(sheet["!ref"]);
-  const dateKeys = HEADER_ALIASES.date.map(normalizeHeaderKey);
-  const amountKeys = [
-    ...HEADER_ALIASES.withdrawal,
-    ...HEADER_ALIASES.deposit,
-    ...HEADER_ALIASES.amount
-  ].map(normalizeHeaderKey);
-
-  // A real header row has BOTH a date column and an amount column. A single
-  // match is not enough: ICICI's preamble contains "Transaction Type: | DR",
-  // and "dr" alone used to be mistaken for the header row.
-  let fallback = -1;
-  for (let r = range.s.r; r <= Math.min(range.e.r, 40); r++) {
-    let hasDate = false, hasAmount = false, hits = 0;
+  let firstSingleMatchRow = -1;
+  for (let r = range.s.r; r <= Math.min(range.e.r, 30); r++) {
+    let hits = 0;
     for (let c = range.s.c; c <= range.e.c; c++) {
       const cell = sheet[xlsx.utils.encode_cell({ r, c })];
       if (cell && typeof cell.v === "string") {
         const val = normalizeHeaderKey(cell.v);
-        if (dateKeys.includes(val)) { hasDate = true; hits++; }
-        else if (amountKeys.includes(val)) { hasAmount = true; hits++; }
+        if (HEADER_ROW_DETECTORS.includes(val)) {
+          hits++;
+        }
       }
     }
-    if (hasDate && hasAmount) return r;
-    if (hits >= 2 && fallback < 0) fallback = r;
+    if (hits >= 2) return r;
+    if (hits === 1 && firstSingleMatchRow < 0) firstSingleMatchRow = r;
   }
-  return fallback >= 0 ? fallback : 0;
+  return firstSingleMatchRow >= 0 ? firstSingleMatchRow : 0;
 }
 
 const MONTH_NAME_TO_NUM = {
