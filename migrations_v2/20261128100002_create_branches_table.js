@@ -5,7 +5,7 @@ export async function up(knex) {
     table.integer("company_id")
       .notNullable()
       .references("id")
-      .inTable("companies");
+      .inTable("app_test.companies");
 
     table.text("code").notNullable();
     table.text("name").notNullable();
@@ -19,7 +19,7 @@ export async function up(knex) {
 
     table.integer("created_by")
       .references("id")
-      .inTable("users");
+      .inTable("app_test.users");
 
     table.timestamp("created_at", { useTz: true })
       .notNullable()
@@ -41,7 +41,7 @@ export async function up(knex) {
 
   await knex.raw(`
     CREATE UNIQUE INDEX branches_name_uq
-    ON branches (company_id, lower(name))
+    ON app_test.branches (company_id, lower(name))
   `);
 }
 

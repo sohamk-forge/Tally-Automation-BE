@@ -3,13 +3,13 @@ export async function up(knex) {
     table.integer("branch_id")
       .notNullable()
       .references("id")
-      .inTable("branches")
+      .inTable("app_test.branches")
       .onDelete("CASCADE");
 
     table.text("page_key")
       .notNullable()
       .references("key")
-      .inTable("pages");
+      .inTable("app_test.pages");
 
     table.boolean("enabled").notNullable();
 
