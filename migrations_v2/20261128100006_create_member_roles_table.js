@@ -34,7 +34,7 @@ export async function up(knex) {
 
   await knex.raw(`
     CREATE UNIQUE INDEX member_roles_active_uq
-    ON member_roles (
+    ON app_test.member_roles (
       user_id,
       role_id,
       COALESCE(branch_id, 0)
