@@ -5,7 +5,7 @@ export async function up(knex) {
     table.integer("company_id")
       .notNullable()
       .references("id")
-      .inTable("companies");
+      .inTable("app_test.companies");
 
     table.text("code").notNullable();
     table.text("name").notNullable();

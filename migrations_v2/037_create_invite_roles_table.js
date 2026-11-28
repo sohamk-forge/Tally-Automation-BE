@@ -3,17 +3,17 @@ export async function up(knex) {
     table.integer("invite_id")
       .notNullable()
       .references("id")
-      .inTable("invites")
+      .inTable("app_test.invites")
       .onDelete("CASCADE");
 
     table.integer("role_id")
       .notNullable()
       .references("id")
-      .inTable("roles");
+      .inTable("app_test.roles");
 
     table.integer("branch_id")
       .references("id")
-      .inTable("branches");
+      .inTable("app_test.branches");
   });
 }
 

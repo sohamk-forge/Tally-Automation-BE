@@ -7,7 +7,7 @@ export async function up(knex) {
     table.integer("user_id")
       .notNullable()
       .references("id")
-      .inTable("users");
+      .inTable("app_test.users");
 
     table.integer("role_id").notNullable();
 
@@ -15,7 +15,7 @@ export async function up(knex) {
 
     table.integer("granted_by")
       .references("id")
-      .inTable("users");
+      .inTable("app_test.users");
 
     table.timestamp("granted_at", { useTz: true })
       .notNullable()
@@ -25,11 +25,11 @@ export async function up(knex) {
 
     table.foreign(["company_id", "role_id"])
       .references(["company_id", "id"])
-      .inTable("roles");
+      .inTable("app_test.roles");
 
     table.foreign(["company_id", "branch_id"])
       .references(["company_id", "id"])
-      .inTable("branches");
+      .inTable("app_test.branches");
   });
 
   await knex.raw(`
