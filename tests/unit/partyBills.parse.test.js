@@ -108,3 +108,35 @@ describe("all-ledgers sync request", () => {
     expect(getAllLedgersXML("Acme")).toContain("ISBILLWISEON");
   });
 });
+
+describe("billsResponseError", () => {
+  const ok = `<ENVELOPE><BODY><DATA><COLLECTION>
+    <BILL><NAME>INV-1</NAME><PARENT>ABC</PARENT><CLOSINGBALANCE>-1.00</CLOSINGBALANCE></BILL>
+  </COLLECTION></DATA></BODY></ENVELOPE>`;
+  const check = async (xml) => {
+    const { billsResponseError } = await import("../../src/services/partyBills.service.js");
+    return billsResponseError(xml, xml ? parseXMLKeepText(xml, BILL_TEXT_TAGS) : undefined);
+  };
+
+  it("accepts a well-formed collection response, including one with no bills", async () => {
+    expect(await check(ok)).toBeNull();
+    expect(await check("<ENVELOPE><BODY><DATA><COLLECTION></COLLECTION></DATA></BODY></ENVELOPE>")).toBeNull();
+  });
+
+  it("flags an empty response, ERRORMSG and Unknown Request", async () => {
+    expect(await check("")).toMatch(/error/i);
+    expect(await check("<ENVELOPE><ERRORMSG>Bad</ERRORMSG></ENVELOPE>")).toMatch(/error/i);
+    expect(await check("<ENVELOPE>Unknown Request</ENVELOPE>")).toMatch(/error/i);
+  });
+
+  it("flags <STATUS>0</STATUS>, as the /ledgers route does", async () => {
+    expect(await check("<ENVELOPE><HEADER><STATUS>0</STATUS></HEADER><BODY><DATA></DATA></BODY></ENVELOPE>")).toMatch(/error/i);
+    expect(await check("<ENVELOPE><HEADER><STATUS> 0 </STATUS></HEADER><BODY><DATA><COLLECTION/></DATA></BODY></ENVELOPE>")).toMatch(/error/i);
+  });
+
+  it("flags a response without ENVELOPE/BODY/DATA, so the stored bills are not wiped", async () => {
+    expect(await check("<RESPONSE>Something else</RESPONSE>")).toMatch(/DATA/);
+    expect(await check("<ENVELOPE><BODY></BODY></ENVELOPE>")).toMatch(/DATA/);
+    expect(await check("<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER></ENVELOPE>")).toMatch(/DATA/);
+  });
+});

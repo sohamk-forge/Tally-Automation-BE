@@ -53,6 +53,26 @@ export function parseBillsResponse(parsed) {
 }
 
 /**
+ * Why a bills response must not replace the stored bills, or null when it is
+ * usable. A sync deletes before inserting, so anything that is not a real
+ * collection answer (an error, STATUS 0, no ENVELOPE/BODY/DATA) must be refused
+ * rather than read as "no bills".
+ */
+export function billsResponseError(responseXML, parsed) {
+  if (!responseXML || responseXML.includes("<ERRORMSG>") || responseXML.includes("Unknown Request")) {
+    return "Tally returned an error for the outstanding bills request";
+  }
+  if (/<STATUS>\s*0\s*<\/STATUS>/.test(responseXML)) {
+    return "Tally returned an error (STATUS 0) for the outstanding bills request";
+  }
+  const data = parsed?.ENVELOPE?.BODY?.DATA;
+  if (data === undefined || data === null) {
+    return "Tally's outstanding bills response has no ENVELOPE/BODY/DATA; stored bills were left unchanged";
+  }
+  return null;
+}
+
+/**
  * Fetch outstanding bills from Tally and replace the stored ones, in one
  * transaction: all of the company's bills, or only ledgerName's when given.
  */
@@ -62,19 +82,22 @@ export async function syncPartyBills(companyId, company, userId, ledgerName) {
   const { sendToTallyViaConnector } = await import("./connectorSync.service.js");
   const { parseXMLKeepText } = await import("./parser.js");
 
+  // Taken before the read: a receipt pushed while Tally answers must not look
+  // older than this sync (countsAsOwnPush compares updated_at with synced_at).
+  const syncedAt = new Date();
   const responseXML = await sendToTallyViaConnector(
     companyId,
     getOutstandingBillsXML(company, ledgerName),
     "sync",
     userId,
   );
-  if (!responseXML || responseXML.includes("<ERRORMSG>") || responseXML.includes("Unknown Request")) {
-    throw new Error("Tally returned an error for the outstanding bills request");
-  }
+  const parsed = responseXML ? parseXMLKeepText(responseXML, BILL_TEXT_TAGS) : undefined;
+  const error = billsResponseError(responseXML, parsed);
+  if (error) throw new Error(error);
 
   // One row per (party, bill): the table's unique key.
   const byKey = new Map();
-  for (const r of parseBillsResponse(parseXMLKeepText(responseXML, BILL_TEXT_TAGS))) {
+  for (const r of parseBillsResponse(parsed)) {
     byKey.set(`${r.party_ledger_name}\u0000${r.bill_name}`, r);
   }
   const rows = [...byKey.values()];
@@ -94,8 +117,8 @@ export async function syncPartyBills(companyId, company, userId, ledgerName) {
       await client.query(
         `INSERT INTO app_test.party_bills
            (company_id, party_ledger_name, bill_name, bill_date, due_date, opening_amount, pending_amount, synced_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())`,
-        [companyId, r.party_ledger_name, r.bill_name, r.bill_date, r.due_date, r.opening_amount, r.pending_amount],
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [companyId, r.party_ledger_name, r.bill_name, r.bill_date, r.due_date, r.opening_amount, r.pending_amount, syncedAt],
       );
     }
     await client.query("COMMIT");
