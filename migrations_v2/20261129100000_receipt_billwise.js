@@ -1,7 +1,8 @@
 /**
  * Bill-wise allocation for Receipts pushed from bank statements.
  *
- * - ledgers.is_billwise: Tally's ISBILLWISEON flag per ledger.
+ * - ledgers.is_billwise / all_ledger_details.is_billwise: Tally's ISBILLWISEON
+ *   flag per ledger (/ledgers writes the first, the company sync the second).
  * - party_bills: each debtor's outstanding bills as last synced from Tally
  *   (pending_amount = Bill CLOSINGBALANCE).
  * - contra_vouchers.bill_allocations: the allocation lines pushed with a receipt.
@@ -17,6 +18,12 @@ export async function up(knex) {
 
   if (!(await s().hasColumn("ledgers", "is_billwise"))) {
     await s().alterTable("ledgers", (table) => {
+      table.boolean("is_billwise").notNullable().defaultTo(false);
+    });
+  }
+
+  if (!(await s().hasColumn("all_ledger_details", "is_billwise"))) {
+    await s().alterTable("all_ledger_details", (table) => {
       table.boolean("is_billwise").notNullable().defaultTo(false);
     });
   }
@@ -74,6 +81,12 @@ export async function down(knex) {
   }
 
   await s().dropTableIfExists("party_bills");
+
+  if (await s().hasColumn("all_ledger_details", "is_billwise")) {
+    await s().alterTable("all_ledger_details", (table) => {
+      table.dropColumn("is_billwise");
+    });
+  }
 
   if (await s().hasColumn("ledgers", "is_billwise")) {
     await s().alterTable("ledgers", (table) => {

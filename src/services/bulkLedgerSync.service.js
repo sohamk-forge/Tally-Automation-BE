@@ -24,14 +24,14 @@ import { PUSHED_LEDGER_GUID_PREFIX } from "./masterUpsert.service.js";
 const TABLE = "app_test.all_ledger_details";
 const CHUNK = 1000;
 
-// The 20 data columns the route builds (same names and order as its `columns`
+// The 21 data columns the route builds (same names and order as its `columns`
 // array) + the identity columns + primary_group. A fixed list, so every INSERT
 // chunk has the same shape no matter which rows carry a primary_group.
 const DATA_COLUMNS = [
   "company_id", "company_name", "ledger_name", "parent_group", "address", "state", "country", "pincode",
   "pan_number", "gst_number", "gst_registration_type", "contact_name", "phone_number",
   "primary_phone_number", "fax_no", "email", "opening_balance", "closing_balance",
-  "opening_balance_type", "closing_balance_type"
+  "opening_balance_type", "closing_balance_type", "is_billwise"
 ];
 const INSERT_COLUMNS = [...DATA_COLUMNS, "guid", "master_id", "alter_id", "primary_group"];
 
@@ -77,7 +77,7 @@ export async function bulkSyncLedgers(client, companyId, records, groupHierarchy
   // ---- 1. ONE read: every row this company has (soft-deleted included, like the old lookups) ----
   const { rows } = await client.query(
     `SELECT id, guid, master_id, alter_id, ledger_name, primary_group,
-            opening_balance, closing_balance, opening_balance_type, closing_balance_type
+            opening_balance, closing_balance, opening_balance_type, closing_balance_type, is_billwise
        FROM ${TABLE}
       WHERE company_id = $1
       ORDER BY id`,
@@ -165,6 +165,7 @@ export async function bulkSyncLedgers(client, companyId, records, groupHierarchy
         closing_balance: rec.closingBalance,
         opening_balance_type: rec.openingBalanceType,
         closing_balance_type: rec.closingBalanceType,
+        is_billwise: !!rec.data.is_billwise,
         insertData: { ...rec.data }
       };
       newRows.push(row);
@@ -196,6 +197,7 @@ export async function bulkSyncLedgers(client, companyId, records, groupHierarchy
         existing.closing_balance = rec.closingBalance;
         existing.opening_balance_type = rec.openingBalanceType;
         existing.closing_balance_type = rec.closingBalanceType;
+        existing.is_billwise = !!rec.data.is_billwise;
         pushTo(byGuid, existing.guid, existing);
         if (existing.master_id != null) pushTo(byMaster, existing.master_id, existing);
         pushTo(byName, existing.ledger_name, existing);
@@ -222,6 +224,18 @@ export async function bulkSyncLedgers(client, companyId, records, groupHierarchy
           if (r.isNew) Object.assign(r.insertData, cols);
           else touch(r, cols);
           Object.assign(r, cols);
+        }
+      }
+
+      // Like the balances, ISBILLWISEON is written even when the master update is skipped:
+      // rows synced before the is_billwise column existed hold the default false with an
+      // unchanged alter_id.
+      const isBillwise = !!rec.data.is_billwise;
+      for (const r of byName.get(ledgerName) || []) {
+        if (Boolean(r.is_billwise) !== isBillwise) {
+          if (r.isNew) r.insertData.is_billwise = isBillwise;
+          else touch(r, { is_billwise: isBillwise });
+          r.is_billwise = isBillwise;
         }
       }
     }

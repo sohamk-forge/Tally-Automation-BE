@@ -35,7 +35,7 @@ import { parseTallyAmount } from "../utils/tallyAmount.js";
 import { computeProfitLoss } from "../services/profitLossCalc.js";
 import { adoptPushedLedgerRow } from "../services/masterUpsert.service.js";
 import { bulkSyncLedgers } from "../services/bulkLedgerSync.service.js";
-import { syncPartyBills, isBillwiseOn, writeLedgerBillwiseFlags } from "../services/partyBills.service.js";
+import { syncPartyBills, isBillwiseOn } from "../services/partyBills.service.js";
 import { parseVouchersIsolated, recoverCorruptVouchers } from "../services/voucherParse.service.js";
 import { isTransientDbError, sleepMs, withDbRetry } from "../utils/transientDbError.js";
     import {
@@ -3007,7 +3007,7 @@ router.get("/all-ledgers-sync", async (req, res) => {
     client = await pool.connect();
     await client.query("BEGIN");
 
-    let inserted = 0, updated = 0, ignored = 0, primaryGroupUpdated = 0;
+    let inserted = 0, updated = 0, ignored = 0, primaryGroupUpdated = 0, billwiseLedgers = 0;
     const insertedLedgers = [];
     const updatedLedgers = [];
     const syncedLedgerNames = new Set();
@@ -3018,7 +3018,6 @@ router.get("/all-ledgers-sync", async (req, res) => {
     // runs the original row-by-row writes instead (identical results, many more round trips).
     const useLegacyRowWrites = process.env.SYNC_LEGACY_ROW_WRITES === "true";
     const ledgerRecords = [];
-    const billwiseFlags = []; // ISBILLWISEON per ledger -> app_test.ledgers.is_billwise
 
     for (const ledger of list) {
       let rawLedgerName =
@@ -3036,12 +3035,8 @@ router.get("/all-ledgers-sync", async (req, res) => {
       if (originalGuid && REAL_TALLY_GUID_PATTERN.test(guid)) syncedLedgerGuids.add(guid.toLowerCase());
       const masterId = ledger?.MASTERID || ledger?.$?.MASTERID || null;
       const alterId = ledger?.ALTERID || ledger?.$?.ALTERID || null;
-      billwiseFlags.push({
-        name: ledgerName,
-        guid: originalGuid && REAL_TALLY_GUID_PATTERN.test(guid) ? guid : null,
-        masterId,
-        isBillwise: isBillwiseOn(ledger?.ISBILLWISEON)
-      });
+      const isBillwise = isBillwiseOn(ledger?.ISBILLWISEON);
+      if (isBillwise) billwiseLedgers++;
 
       const openingBalance = cleanBalance(ledger?.OPENINGBALANCE);
       const closingBalance = cleanBalance(ledger?.CLOSINGBALANCE);
@@ -3077,14 +3072,14 @@ router.get("/all-ledgers-sync", async (req, res) => {
       const data = [
         companyId, company, ledgerName, parentGroup, address, state, country, pincode,
         panNumber, gstNumber, gstRegistrationType, contactPerson, phone, mobile, fax, email,
-        openingBalance, closingBalance, openingBalanceType, closingBalanceType
+        openingBalance, closingBalance, openingBalanceType, closingBalanceType, isBillwise
       ];
 
       const columns = [
         "company_id", "company_name", "ledger_name", "parent_group", "address", "state", "country", "pincode",
         "pan_number", "gst_number", "gst_registration_type", "contact_name", "phone_number",
         "primary_phone_number", "fax_no", "email", "opening_balance", "closing_balance",
-        "opening_balance_type", "closing_balance_type"
+        "opening_balance_type", "closing_balance_type", "is_billwise"
       ];
 
       if (!useLegacyRowWrites) {
@@ -3124,6 +3119,13 @@ router.get("/all-ledgers-sync", async (req, res) => {
                 OR opening_balance_type IS DISTINCT FROM $3
                 OR closing_balance_type IS DISTINCT FROM $4)`,
           [openingBalance, closingBalance, openingBalanceType, closingBalanceType, companyId, ledgerName]
+        );
+        // Same for ISBILLWISEON: rows synced before is_billwise existed keep their alter_id.
+        await client.query(
+          `UPDATE app_test.all_ledger_details
+              SET is_billwise = $1, updated_at = NOW()
+            WHERE company_id = $2 AND ledger_name = $3 AND is_billwise IS DISTINCT FROM $1`,
+          [isBillwise, companyId, ledgerName]
         );
       }
 
@@ -3172,24 +3174,13 @@ router.get("/all-ledgers-sync", async (req, res) => {
       client, "app_test.all_ledger_details", "ledger_name", companyId, syncedLedgerNames, syncedLedgerGuids
     );
 
-    // Bill-wise flags and outstanding bills are extras: a failure in either is
-    // reported as a warning and does not fail the ledger sync.
-    const warnings = [];
-    let billwise = null;
-    await client.query("SAVEPOINT sp_billwise_flags");
-    try {
-      billwise = await writeLedgerBillwiseFlags(client, companyId, company, billwiseFlags);
-      await client.query("RELEASE SAVEPOINT sp_billwise_flags");
-    } catch (flagErr) {
-      await client.query("ROLLBACK TO SAVEPOINT sp_billwise_flags");
-      console.log("⚠️ ALL LEDGERS SYNC: bill-wise flags not written:", flagErr.message);
-      warnings.push(`Bill-wise flags were not saved: ${flagErr.message}`);
-    }
-
     await client.query("COMMIT");
     client.release();
     client = null; // released before the bills request, so no connection is held while Tally works
 
+    // Outstanding bills are an extra: a failure is reported as a warning and
+    // does not fail the ledger sync.
+    const warnings = [];
     let bills = null;
     try {
       bills = await syncPartyBills(companyId, company, userId);
@@ -3206,8 +3197,7 @@ router.get("/all-ledgers-sync", async (req, res) => {
       summary: {
         total_found: list.length, inserted, updated, ignored, soft_deleted: softDeleted, restored,
         primary_group_updated: primaryGroupUpdated, group_hierarchy_loaded: !!groupHierarchy,
-        billwise_ledgers: billwiseFlags.filter((f) => f.isBillwise).length,
-        billwise_flags_written: billwise ? billwise.updated + billwise.inserted : null,
+        billwise_ledgers: billwiseLedgers,
         bills_synced: bills ? bills.count : null
       },
       ...(warnings.length ? { warnings } : {}),
