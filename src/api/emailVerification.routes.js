@@ -58,6 +58,9 @@ const verifyLimiter = rateLimit({
    OTP entry screen before letting the user into the app.
 ========================================= */
 router.get("/status", verifySession(), async (req, res) => {
+  // Per-user state that flips right after /verify — a cached/304 copy kept
+  // the verify screen up until a manual refresh.
+  res.set("Cache-Control", "no-store");
   try {
     const userId = await getLocalUserId(req.session.getUserId());
     if (!userId) {

@@ -1123,6 +1123,8 @@ export const getStockGroupSummaryXML = (company) => {
             <TYPE>StockItem</TYPE>
             <NATIVEMETHOD>Name</NATIVEMETHOD>
             <NATIVEMETHOD>Parent</NATIVEMETHOD>
+            <NATIVEMETHOD>Alias</NATIVEMETHOD>
+            <NATIVEMETHOD>PartNumber</NATIVEMETHOD>
             <NATIVEMETHOD>BaseUnits</NATIVEMETHOD>
             <NATIVEMETHOD>ClosingBalance</NATIVEMETHOD>
             <NATIVEMETHOD>ClosingValue</NATIVEMETHOD>

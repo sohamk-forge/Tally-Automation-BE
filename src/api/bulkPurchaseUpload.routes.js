@@ -400,7 +400,24 @@ router.get("/bulk-purchase-upload/:batchId/status", verifySession(), async (req,
     const counts = { pending_dispatch: 0, matched: 0, pushed: 0 };
     result.rows.forEach((r) => { counts[r.match_status] = r.count; });
 
-    return res.status(200).json({ status: "success", batchId, counts });
+    // match_status only tracks "handed off"; the push outcome lives on
+    // invoice_extractions.sync_status. Without this, invoices blocked on a
+    // missing stock item/ledger look like a successful upload.
+    const reviewResult = await pool.query(
+      `
+      SELECT ie.sync_status, COUNT(DISTINCT ie.id)::int AS count
+      FROM ${DB_SCHEMA}.purchase_po_lines p
+      JOIN ${DB_SCHEMA}.invoice_extractions ie ON ie.id = p.invoice_extraction_id
+      WHERE p.company_id = $1 AND p.source_batch_id = $2
+        AND ie.sync_status IN ('stock_missing','ledger_missing','ledger_and_stock_missing','failed')
+      GROUP BY ie.sync_status
+      `,
+      [companyId, batchId]
+    );
+    const review = { stock_missing: 0, ledger_missing: 0, ledger_and_stock_missing: 0, failed: 0, total: 0 };
+    reviewResult.rows.forEach((r) => { review[r.sync_status] = r.count; review.total += r.count; });
+
+    return res.status(200).json({ status: "success", batchId, counts, review });
   } catch (error) {
     console.error("Bulk purchase status error:", error);
     return res.status(500).json({ status: "error", message: error.message });
