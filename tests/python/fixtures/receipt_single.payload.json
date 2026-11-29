@@ -1,0 +1,14 @@
+{
+  "company": "Test Co & Sons",
+  "voucher_type": "receipt",
+  "voucher_type_name": "",
+  "voucher_number": "",
+  "date": "20261129",
+  "party_ledger": "Acme Traders",
+  "narration": "NEFT from Acme",
+  "ledgers": [
+    {"ledger_name": "Acme Traders", "amount": 10000, "is_positive": false},
+    {"ledger_name": "HDFC Bank", "amount": -10000, "is_positive": true,
+     "bank_allocation": {"bank_name": "HDFC Bank", "party_name": "Acme Traders", "instrument_number": "UTR123"}}
+  ]
+}

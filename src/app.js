@@ -200,6 +200,8 @@ import journalVoucherRoutes
 import stockJournalRoutes
   from "./api/stockJournal.routes.js";
 
+import partyBillsRoutes from "./api/partyBills.routes.js";
+
 import salesAccountRoutes
  from "./api/salesAccount.routes.js";
 
@@ -695,6 +697,8 @@ app.use(
    VOUCHER APIs
 ================================= */
 app.use("/api/v1/voucher", ...requireSessionAndCompany(), voucherRoutes);
+
+app.use("/api/v1/party-bills", ...requireSessionAndCompany(), partyBillsRoutes);
 
 app.use("/api/v1/sales", ...requireSessionAndCompany(), salesAccountRoutes);
 

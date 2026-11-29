@@ -25,6 +25,7 @@ import { resolveUserId } from "../utils/resolveUserId.js";
 import { readDateWindow } from "../utils/dateWindow.js";
 import { validateSplitParts, paiseToAmount } from "../utils/splitTransaction.js";
 import { assertCompanyAccess, assertCompanyRefs, ownedCompaniesSql, resolveOwnedCompanyByName } from "../middleware/companyAccess.middleware.js";
+import { validateBillAllocations } from "../services/billAllocations.js";
 
 
 const router = express.Router();
@@ -813,7 +814,7 @@ router.delete("/statement-files", async (req, res) => {
    "excel:<file_name>" or "pdf:<document_id>"; row_id is the FE row id.
 =========================== */
 
-const DRAFT_FIELDS = ["ledger", "voucher", "narration"];
+const DRAFT_FIELDS = ["ledger", "voucher", "narration", "bill_allocations"];
 
 router.get("/statement-drafts", async (req, res) => {
   try {
@@ -823,7 +824,7 @@ router.get("/statement-drafts", async (req, res) => {
     }
 
     const result = await db.query(
-      `SELECT row_id, ledger, voucher, narration
+      `SELECT row_id, ledger, voucher, narration, bill_allocations
        FROM ${DB_SCHEMA}.bank_statement_drafts
        WHERE company_id = $1 AND statement_key = $2`,
       [company_id, statement_key]
@@ -860,7 +861,8 @@ router.put("/statement-drafts", async (req, res) => {
     const params = [company_id, statement_key, String(row_id), userId];
     const cols = fields.map((f) => {
       const v = req.body[f];
-      params.push(v === null || v === undefined ? null : String(v));
+      params.push(v === null || v === undefined ? null
+        : typeof v === "object" ? JSON.stringify(v) : String(v));
       return { col: f, ph: `$${params.length}` };
     });
 
@@ -1388,7 +1390,12 @@ router.get("/filter", async (req, res) => {
    voucher that was previously force-pushed and later bounces back to
    WAITING_LEDGER/FAILED doesn't silently keep a stale force_push=true.
 =========================== */
-async function assignPartyLedger(vouchers, forcePushFlag, userId) {
+/* bill_allocations on a push item: null / [] mean "none". Anything else is
+   validated (validateBillAllocations) and stored as JSON, or rejected. */
+const hasBillAllocations = (a) => (Array.isArray(a) ? a.length > 0 : a != null);
+const BILL_ALLOCATIONS_RECEIPT_ONLY = "bill_allocations only allowed on receipts";
+
+export async function assignPartyLedger(vouchers, forcePushFlag, userId) {
   const allowed = ["payment", "receipt", "contra"];
 
   const queued = [];
@@ -1476,6 +1483,33 @@ async function assignPartyLedger(vouchers, forcePushFlag, userId) {
 
     const isContra = v.voucher_type.toLowerCase() === "contra";
 
+    // Bill allocations: receipts only, and they must add up to the amount
+    // stored on the row (never an amount from the request body).
+    let billAllocationsJson = null;
+    if (hasBillAllocations(v.bill_allocations)) {
+      if (v.voucher_type.toLowerCase() !== "receipt") {
+        invalid.push({ id: v.id, reason: BILL_ALLOCATIONS_RECEIPT_ONLY });
+        continue;
+      }
+      const amt = await db.query(
+        `SELECT amount FROM ${DB_SCHEMA}.contra_vouchers
+         WHERE id = $1
+           AND status IN ('WAITING_LEDGER', 'FAILED')
+           AND company_id IN (${ownedCompaniesSql("$2")})`,
+        [v.id, userId]
+      );
+      if (!amt.rows.length) {
+        notFound.push(v.id);
+        continue;
+      }
+      const check = validateBillAllocations(v.bill_allocations, amt.rows[0].amount);
+      if (!check.ok) {
+        invalid.push({ id: v.id, reason: check.error });
+        continue;
+      }
+      billAllocationsJson = check.allocations.length ? JSON.stringify(check.allocations) : null;
+    }
+
     // Optional Tally voucher type name (e.g. "Fees Receipt") under the base
     // type. Only accepted if it is a synced type of this company whose root
     // is the chosen base type; the base type still drives the ledger entries.
@@ -1509,13 +1543,15 @@ async function assignPartyLedger(vouchers, forcePushFlag, userId) {
        force_push    = $4,
        user_id       = $5,
        voucher_type_name = $7,
+       bill_allocations  = $8::jsonb,
        status        = 'PENDING'
      WHERE id = $6
        AND status IN ('WAITING_LEDGER', 'FAILED')
        AND company_id IN (${ownedCompaniesSql("$5")})
      RETURNING *`,
     [v.party_ledger, v.voucher_type.toLowerCase(),
-     isContra ? v.party_ledger : null, forcePushFlag, userId, v.id, typeName]
+     isContra ? v.party_ledger : null, forcePushFlag, userId, v.id, typeName,
+     billAllocationsJson]
   );
 
     if (result.rows.length === 0) {
@@ -1877,6 +1913,25 @@ async function clubVoucherRows(rawItems, forcePushFlag, userId) {
   const clubGroupId = randomUUID();
   const leaderId = rows[0].id;
 
+  // Bill allocations are per row: the worker writes one party line per
+  // member for that member's own amount, so each member's lines are checked
+  // against ITS amount in the DB and stored on ITS row. One bad member
+  // rejects the whole group (never push half a voucher).
+  const allocsById = new Map(items.map(v => [String(Number(v.id)), v.bill_allocations]));
+  const allocationsJsonById = new Map();
+  for (const r of rows) {
+    const allocs = allocsById.get(String(r.id));
+    if (!hasBillAllocations(allocs)) continue;
+    if (voucherType !== "receipt") {
+      return resp(400, { success: false, message: BILL_ALLOCATIONS_RECEIPT_ONLY });
+    }
+    const check = validateBillAllocations(allocs, r.amount);
+    if (!check.ok) {
+      return resp(400, { success: false, message: `Transaction ${r.id}: ${check.error}` });
+    }
+    allocationsJsonById.set(String(r.id), JSON.stringify(check.allocations));
+  }
+
   // Assign ledgers + group in one transaction so a half-built club can't
   // be picked up by the worker.
   const client = await db.connect();
@@ -1893,11 +1948,13 @@ async function clubVoucherRows(rawItems, forcePushFlag, userId) {
              force_push     = $3,
              user_id        = $4,
              club_group_id  = $5,
+             bill_allocations = $7::jsonb,
              status         = 'PENDING',
              updated_at     = NOW()
          WHERE id = $6
          RETURNING *`,
-        [ledgerById.get(String(r.id)), voucherType, forcePushFlag, userId, clubGroupId, r.id]
+        [ledgerById.get(String(r.id)), voucherType, forcePushFlag, userId, clubGroupId, r.id,
+         allocationsJsonById.get(String(r.id)) ?? null]
       );
       updated.push(u.rows[0]);
     }

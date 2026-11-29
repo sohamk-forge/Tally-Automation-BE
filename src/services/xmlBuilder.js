@@ -179,6 +179,8 @@ export const getLedgerDetailsXML = (
 
 <FETCH>ALTERID</FETCH>
 
+<FETCH>ISBILLWISEON</FETCH>
+
       </FETCHLIST>
 
     </DESC>
@@ -190,6 +192,51 @@ export const getLedgerDetailsXML = (
 
 };
 
+
+/* ==================================================
+  OUTSTANDING BILLS (bill-wise)
+  One ledger's bills when ledgerName is given, else every bill of a
+  ledger that belongs to Sundry Debtors (sub-groups included). CLOSINGBALANCE is the pending
+  amount. Names are passed RAW: this function XML-escapes them.
+================================================== */
+
+export const getOutstandingBillsXML = (company, ledgerName) => {
+  const scope = ledgerName
+    ? `<CHILDOF>${escapeXml(ledgerName)}</CHILDOF>`
+    : `<FILTERS>BillDebtorFilter</FILTERS>`;
+  const filter = ledgerName
+    ? ""
+    : `<SYSTEM TYPE="Formulae" NAME="BillDebtorFilter">$$IsLedOfGrp:$Parent:"Sundry Debtors"</SYSTEM>`;
+
+  return `
+<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>OutstandingBills</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVCURRENTCOMPANY>${escapeXml(company)}</SVCURRENTCOMPANY>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="OutstandingBills" ISMODIFY="No">
+            <TYPE>Bill</TYPE>
+            ${scope}
+            <FETCH>NAME, PARENT, BILLDATE, BILLDUE, OPENINGBALANCE, CLOSINGBALANCE</FETCH>
+          </COLLECTION>
+          ${filter}
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>
+`;
+};
 
 export const getGroupSummaryCRXML = (company) => {
 
@@ -630,7 +677,9 @@ export const getGroupSummaryCRXML = (company) => {
 
                               ISOPTIONAL,
 
-                              ALLLEDGERENTRIES.LIST
+                              ALLLEDGERENTRIES.LIST,
+
+                              ALLLEDGERENTRIES.BILLALLOCATIONS.LIST
 
                           </FETCH>
 
@@ -1362,7 +1411,9 @@ export const getAllLedgersXML = (company) => {
 
               GUID,
               MASTERID,
-              ALTERID
+              ALTERID,
+
+              ISBILLWISEON
 
             </FETCH>
 
