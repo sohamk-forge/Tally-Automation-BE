@@ -110,8 +110,27 @@ export async function syncPartyBills(companyId, company, userId, ledgerName) {
 
 /* ── Pending bills shown on the receipt screen ─────────────────────────── */
 
-/** contra_vouchers statuses that mean "queued for or already in Tally". */
-export const OWN_PUSH_STATUSES = ["PENDING", "PENDING_CONNECTOR", "SUCCESS"];
+/**
+ * contra_vouchers statuses of our own receipts that settle bills:
+ * - QUEUED (PENDING = waiting for the push worker, PENDING_CONNECTOR = sent,
+ *   awaiting confirmation) are not in Tally yet, so no bills sync can include
+ *   them: they always count, however old.
+ * - PUSHED (SUCCESS) is in Tally, so it is already in any bills sync taken
+ *   after it: it counts only when updated after the last sync.
+ * FAILED / CANCELLED / WAITING_LEDGER / DUPLICATE_FOUND / SPLIT never count.
+ */
+export const OWN_QUEUED_STATUSES = ["PENDING", "PENDING_CONNECTOR"];
+export const OWN_PUSHED_STATUSES = ["SUCCESS"];
+export const OWN_PUSH_STATUSES = [...OWN_QUEUED_STATUSES, ...OWN_PUSHED_STATUSES];
+
+/** Whether a contra_vouchers row's allocations still need deducting from synced bills. */
+export function countsAsOwnPush({ status, updated_at }, syncedAt) {
+  if (OWN_QUEUED_STATUSES.includes(status)) return true;
+  if (OWN_PUSHED_STATUSES.includes(status)) {
+    return new Date(updated_at).getTime() > new Date(syncedAt).getTime();
+  }
+  return false;
+}
 
 const toCents = (n) => Math.round(Number(n) * 100);
 
@@ -189,9 +208,10 @@ export async function getPendingBills(companyId, ledgerName) {
       WHERE company_id = $1
         AND party_ledger = $2
         AND bill_allocations IS NOT NULL
-        AND status = ANY($3::text[])
-        AND updated_at > $4`,
-    [companyId, ledgerName, OWN_PUSH_STATUSES, syncedAt],
+        -- same rule as countsAsOwnPush: queued always, pushed only after the sync
+        AND (status = ANY($3::text[])
+             OR (status = ANY($4::text[]) AND updated_at > $5))`,
+    [companyId, ledgerName, OWN_QUEUED_STATUSES, OWN_PUSHED_STATUSES, syncedAt],
   );
 
   const bills = applyOwnPushes(
