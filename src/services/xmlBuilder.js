@@ -196,7 +196,7 @@ export const getLedgerDetailsXML = (
 /* ==================================================
   OUTSTANDING BILLS (bill-wise)
   One ledger's bills when ledgerName is given, else every bill of a
-  ledger whose parent is Sundry Debtors. CLOSINGBALANCE is the pending
+  ledger that belongs to Sundry Debtors (sub-groups included). CLOSINGBALANCE is the pending
   amount. Names are passed RAW: this function XML-escapes them.
 ================================================== */
 
@@ -206,7 +206,7 @@ export const getOutstandingBillsXML = (company, ledgerName) => {
     : `<FILTERS>BillDebtorFilter</FILTERS>`;
   const filter = ledgerName
     ? ""
-    : `<SYSTEM TYPE="Formulae" NAME="BillDebtorFilter">$Parent:Ledger:$Parent = "Sundry Debtors"</SYSTEM>`;
+    : `<SYSTEM TYPE="Formulae" NAME="BillDebtorFilter">$$IsLedOfGrp:$Parent:"Sundry Debtors"</SYSTEM>`;
 
   return `
 <ENVELOPE>

@@ -35,6 +35,7 @@ import { parseTallyAmount } from "../utils/tallyAmount.js";
 import { computeProfitLoss } from "../services/profitLossCalc.js";
 import { adoptPushedLedgerRow } from "../services/masterUpsert.service.js";
 import { bulkSyncLedgers } from "../services/bulkLedgerSync.service.js";
+import { syncPartyBills } from "../services/partyBills.service.js";
 import { parseVouchersIsolated, recoverCorruptVouchers } from "../services/voucherParse.service.js";
 import { isTransientDbError, sleepMs, withDbRetry } from "../utils/transientDbError.js";
     import {
@@ -710,14 +711,12 @@ router.get("/ledgers", async (req, res) => {
       await client.query(`SAVEPOINT ${savepointName}`);
 
       try {
-        const xmlSafeName = ledgerName
-          .replace(/&/g, "&amp;").replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
-
         let guid = null;
         let gstNumber = null;
+        let isBillwise = false;
 
-        const detailsXML = getLedgerDetailsXML(company, xmlSafeName);
+        // getLedgerDetailsXML escapes the name itself; pass it raw.
+        const detailsXML = getLedgerDetailsXML(company, ledgerName);
         const detailsResponse = await sendToTallyViaConnector(companyId, detailsXML, "sync", userId);
 
         if (
@@ -740,6 +739,11 @@ router.get("/ledgers", async (req, res) => {
             gstNumber = ledger?.PARTYGSTIN
               ? (typeof ledger.PARTYGSTIN === "object" ? ledger.PARTYGSTIN?._ || null : String(ledger.PARTYGSTIN).trim())
               : null;
+            const billwiseRaw = ledger?.ISBILLWISEON;
+            const billwiseText = billwiseRaw && typeof billwiseRaw === "object"
+              ? billwiseRaw._ ?? billwiseRaw["#text"] ?? ""
+              : billwiseRaw ?? "";
+            isBillwise = String(billwiseText).trim().toLowerCase() === "yes";
 
             if (!gstNumber) {
               gstNumber =
@@ -759,8 +763,8 @@ router.get("/ledgers", async (req, res) => {
 
         const result = await upsertRecord(
           "app_test.ledgers", guid, null, null,
-          [companyId, company, ledgerName, gstNumber],
-          ["company_id", "company_name", "name", "gst_number"],
+          [companyId, company, ledgerName, gstNumber, isBillwise],
+          ["company_id", "company_name", "name", "gst_number", "is_billwise"],
           client
         );
 
@@ -778,6 +782,17 @@ router.get("/ledgers", async (req, res) => {
 
     await client.query("COMMIT");
 
+    // Outstanding bills ride along with the ledger sync; a failure here must
+    // not fail the ledgers that were just saved.
+    let bills = null;
+    const warnings = [];
+    try {
+      bills = await syncPartyBills(companyId, company, userId);
+    } catch (err) {
+      console.log("⚠️ PARTY BILLS SYNC FAILED:", err.message);
+      warnings.push(`Outstanding bills were not synced: ${err.message}`);
+    }
+
     return res.status(200).json({
       status: "success",
       company,
@@ -786,8 +801,10 @@ router.get("/ledgers", async (req, res) => {
         inserted,
         updated,
         failed: failedLedgers.length,
-        first_failure: failedLedgers[0] || null
-      }
+        first_failure: failedLedgers[0] || null,
+        bills_synced: bills ? bills.count : null
+      },
+      ...(warnings.length ? { warnings } : {})
     });
 
   } catch (err) {
