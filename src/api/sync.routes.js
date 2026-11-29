@@ -97,6 +97,33 @@ const allowedTables = [
 /* ===================================================
   HELPER FUNCTIONS
 =================================================== */
+// Stock item tags that must stay text: parseXML would turn a part no or
+// batch name like "00123" into the number 123.
+const STOCK_ITEM_TEXT_TAGS = ["NAME", "ALIAS", "PARTNUMBER", "PARTNOOUT", "MAILINGOUT", "BATCHNAME", "GODOWNNAME"];
+
+const toList = (value) => {
+  if (value === null || value === undefined || value === "") return [];
+  return Array.isArray(value) ? value : [value];
+};
+
+// One stock item's BATCHALLOCATIONS.LIST -> [{ batch_name, godown_name, ... }].
+// Quantities come as "10 Nos" and rates as "100.00/Nos", so parseFloat keeps
+// the number. Values are flipped like the item's closing value, since Tally
+// exports stock value as negative.
+const extractBatches = (item) =>
+  toList(item?.["BATCHALLOCATIONS.LIST"])
+    .filter((b) => b && typeof b === "object")
+    .map((b) => ({
+      batch_name: clean(b.BATCHNAME) || null,
+      godown_name: clean(b.GODOWNNAME) || null,
+      opening_qty: parseFloat(b.OPENINGBALANCE) || 0,
+      opening_value: (parseFloat(b.OPENINGVALUE) || 0) * -1,
+      opening_rate: parseFloat(b.OPENINGRATE) || 0,
+      mfg_date: clean(b.MFDON) || null,
+      expiry: clean(b.EXPIRYPERIOD) || null,
+    }))
+    .filter((b) => b.batch_name || b.godown_name);
+
 const clean = (value) => {
   if (value === null || value === undefined) return null;
   return String(value)
@@ -2236,7 +2263,7 @@ router.get("/stock-group-summary-sync", async (req, res) => {
 
     const xml = getStockGroupSummaryXML(company);
     const responseXML = await sendToTallyViaConnector(companyId, xml, "sync", userId);
-    const parsed = await parseXML(responseXML);
+    const parsed = parseXMLKeepText(responseXML, STOCK_ITEM_TEXT_TAGS);
 
     // Company-level default GST rate, for items/groups whose GST source is
     // "As per Company/Stock Group" (their own stored rate is 0). Best effort:
@@ -2350,19 +2377,24 @@ router.get("/stock-group-summary-sync", async (req, res) => {
       }
 
       const aliasName = clean(item?.ALIAS || null) || null;
-      const partNumber = clean(item?.PARTNUMBER || null) || null;
+      // PartNumber is the native field; $PartNoText is the fallback.
+      const partNumber =
+        clean(item?.PARTNUMBER || null) || clean(item?.PARTNOOUT || null) || null;
+      const mailingName = clean(item?.MAILINGOUT || null) || null;
+      const batches = extractBatches(item);
 
       const gstRate = igstRate;
       const gstApplicable = itemGstApplicable;
 
-      return { itemName, groupName, unit, quantity, stockValue, hsnCode, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, aliasName, partNumber };
+      return { itemName, groupName, unit, quantity, stockValue, hsnCode, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, aliasName, partNumber, mailingName, batches };
     }
 
     let inserted = 0, updated = 0;
     const syncedItemNames = new Set();
 
     for (const item of list) {
-      const { itemName, groupName, unit, quantity, stockValue, hsnCode, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, aliasName, partNumber } = extractItemFields(item);
+      const { itemName, groupName, unit, quantity, stockValue, hsnCode, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, aliasName, partNumber, mailingName, batches } = extractItemFields(item);
+      const batchesJson = JSON.stringify(batches);
       if (itemName) syncedItemNames.add(itemName.toLowerCase());
 
       // Keyed on company_id: same-named companies (one per user pairing)
@@ -2383,10 +2415,10 @@ router.get("/stock-group-summary-sync", async (req, res) => {
           UPDATE app_test.stock_group_summary
           SET company_id=$1, company_name=$2, group_name=$3, hsn_code=$4, quantity=$5, stock_value=$6,
               unit=$7, gst_rate=$8, cgst_rate=$9, sgst_rate=$10, igst_rate=$11, gst_applicable=$12,
-              alias_name=$13, part_number=$14, updated_at=NOW()
+              alias_name=$13, part_number=$14, mailing_name=$16, batches=$17::jsonb, updated_at=NOW()
           WHERE id=$15
           `,
-          [companyId, company, groupName, hsnCode, quantity, stockValue, unit, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, aliasName, partNumber, existing.rows[0].id]
+          [companyId, company, groupName, hsnCode, quantity, stockValue, unit, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, aliasName, partNumber, existing.rows[0].id, mailingName, batchesJson]
         );
         updated++;
         continue;
@@ -2395,10 +2427,10 @@ router.get("/stock-group-summary-sync", async (req, res) => {
       await client.query(
         `
         INSERT INTO app_test.stock_group_summary
-        (company_id, company_name, group_name, item_name, hsn_code, quantity, stock_value, unit, gst_rate, cgst_rate, sgst_rate, igst_rate, gst_applicable, alias_name, part_number)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+        (company_id, company_name, group_name, item_name, hsn_code, quantity, stock_value, unit, gst_rate, cgst_rate, sgst_rate, igst_rate, gst_applicable, alias_name, part_number, mailing_name, batches)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb)
         `,
-        [companyId, company, groupName, itemName, hsnCode, quantity, stockValue, unit, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, aliasName, partNumber]
+        [companyId, company, groupName, itemName, hsnCode, quantity, stockValue, unit, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, aliasName, partNumber, mailingName, batchesJson]
       );
       inserted++;
     }
@@ -2416,8 +2448,8 @@ router.get("/stock-group-summary-sync", async (req, res) => {
       company,
       summary: { inserted, updated, soft_deleted: softDeleted, restored, total: list.length },
       data: list.map((item) => {
-        const { itemName, groupName, unit, quantity, stockValue, hsnCode, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, aliasName, partNumber } = extractItemFields(item);
-        return { group_name: groupName, item_name: itemName, hsn_code: hsnCode, quantity, stock_value: stockValue, unit, gst_rate: gstRate, cgst_rate: cgstRate, sgst_rate: sgstRate, igst_rate: igstRate, gst_applicable: gstApplicable, alias_name: aliasName, part_number: partNumber };
+        const { itemName, groupName, unit, quantity, stockValue, hsnCode, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, aliasName, partNumber, mailingName, batches } = extractItemFields(item);
+        return { group_name: groupName, item_name: itemName, hsn_code: hsnCode, quantity, stock_value: stockValue, unit, gst_rate: gstRate, cgst_rate: cgstRate, sgst_rate: sgstRate, igst_rate: igstRate, gst_applicable: gstApplicable, alias_name: aliasName, part_number: partNumber, mailing_name: mailingName, batches };
       })
     });
   } catch (err) {

@@ -1177,6 +1177,9 @@ export const getStockGroupSummaryXML = (company) => {
             <NATIVEMETHOD>BaseUnits</NATIVEMETHOD>
             <NATIVEMETHOD>ClosingBalance</NATIVEMETHOD>
             <NATIVEMETHOD>ClosingValue</NATIVEMETHOD>
+            <NATIVEMETHOD>BatchAllocations</NATIVEMETHOD>
+            <METHOD>PartNoOut:$PartNoText</METHOD>
+            <METHOD>MailingOut:$MailingName</METHOD>
             ${gstRateMethods("StockItem")}
           </COLLECTION>
         </TDLMESSAGE>
@@ -1185,6 +1188,34 @@ export const getStockGroupSummaryXML = (company) => {
   </BODY>
 </ENVELOPE>`;
 };
+
+// Batch-wise movement from vouchers: walks every voucher's inventory entries
+// and returns each entry's batch allocations, plus the item's Part No and
+// Mailing Name. Kept separate from getStockGroupSummaryXML because this is a
+// Voucher collection, not a StockItem one, so it can't share that export.
+// Dates are YYYYMMDD.
+export const getVoucherBatchesXML = (company, fromDate = "20200401", toDate = "20270331") => `
+<ENVELOPE>
+<HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>VoucherBatches</ID></HEADER>
+<BODY><DESC>
+<STATICVARIABLES>
+<SVCURRENTCOMPANY>${escapeXml(company)}</SVCURRENTCOMPANY>
+<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+<SVFROMDATE TYPE="Date">${fromDate}</SVFROMDATE>
+<SVTODATE TYPE="Date">${toDate}</SVTODATE>
+</STATICVARIABLES>
+<TDL><TDLMESSAGE>
+<COLLECTION NAME="VoucherBatches" ISMODIFY="No">
+<TYPE>Voucher</TYPE>
+<WALK>AllInventoryEntries</WALK>
+<NATIVEMETHOD>StockItemName, BatchAllocations</NATIVEMETHOD>
+<FETCH>VoucherNumber, Date, AllInventoryEntries.StockItemName, AllInventoryEntries.BatchAllocations.*</FETCH>
+<METHOD>PartNoOut : $PartNoText:StockItem:$StockItemName</METHOD>
+<METHOD>MailingOut : $MailingName:StockItem:$StockItemName</METHOD>
+</COLLECTION>
+</TDLMESSAGE></TDL>
+</DESC></BODY>
+</ENVELOPE>`;
 
 // Stock-GROUP-level GST — a business can set GST at the group level instead
 // of per item; items with no GST override of their own fall back to this.
