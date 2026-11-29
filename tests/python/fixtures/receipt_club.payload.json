@@ -1,0 +1,18 @@
+{
+  "company": "Test Co & Sons",
+  "voucher_type": "receipt",
+  "voucher_type_name": "Fees Receipt",
+  "voucher_number": "R-7",
+  "date": "20261129",
+  "party_ledger": "Acme Traders",
+  "narration": "row one | row two",
+  "ledgers": [
+    {"ledger_name": "Acme Traders", "amount": 2500.5, "is_positive": false},
+    {"ledger_name": "Beta Stores", "amount": 1500, "is_positive": false},
+    {"ledger_name": "HDFC Bank", "amount": -4000.5, "is_positive": true,
+     "bank_allocations": [
+       {"bank_name": "HDFC Bank", "party_name": "Acme Traders", "instrument_number": "U1", "amount": -2500.5},
+       {"bank_name": "HDFC Bank", "party_name": "Beta Stores", "instrument_number": "", "amount": -1500}
+     ]}
+  ]
+}

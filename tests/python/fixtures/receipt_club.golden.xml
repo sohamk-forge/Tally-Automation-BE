@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ENVELOPE>
+    <HEADER>
+        <VERSION>1</VERSION>
+        <TALLYREQUEST>Import</TALLYREQUEST>
+        <TYPE>Data</TYPE>
+        <ID>Vouchers</ID>
+    </HEADER>
+    <BODY>
+        <DESC>
+            <STATICVARIABLES>
+                <SVVCHIMPORTFORMAT>XML</SVVCHIMPORTFORMAT>
+                <SVCURRENTCOMPANY>Test Co &amp; Sons</SVCURRENTCOMPANY>
+            </STATICVARIABLES>
+        </DESC>
+        <DATA>
+            <TALLYMESSAGE xmlns:UDF="TallyUDF">
+                <VOUCHER VCHTYPE="Fees Receipt" ACTION="Create" OBJVIEW="Accounting Voucher View">
+                    <DATE>20261129</DATE>
+                    <VOUCHERTYPENAME>Fees Receipt</VOUCHERTYPENAME>
+                    <VOUCHERNUMBER>R-7</VOUCHERNUMBER>
+                    <PARTYLEDGERNAME>Acme Traders</PARTYLEDGERNAME>
+                    <NARRATION>row one | row two</NARRATION>
+                    <ALLLEDGERENTRIES.LIST>
+                        <LEDGERNAME>Acme Traders</LEDGERNAME>
+                        <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+                        <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
+                        <AMOUNT>2500.50</AMOUNT>
+                    </ALLLEDGERENTRIES.LIST>
+                    <ALLLEDGERENTRIES.LIST>
+                        <LEDGERNAME>Beta Stores</LEDGERNAME>
+                        <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+                        <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
+                        <AMOUNT>1500.00</AMOUNT>
+                    </ALLLEDGERENTRIES.LIST>
+                    <ALLLEDGERENTRIES.LIST>
+                        <LEDGERNAME>HDFC Bank</LEDGERNAME>
+                        <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+                        <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
+                        <AMOUNT>-4000.50</AMOUNT>
+                        <BANKALLOCATIONS.LIST>
+                            <DATE>20261129</DATE>
+                            <INSTRUMENTDATE>20261129</INSTRUMENTDATE>
+                            <TRANSACTIONTYPE>Cheque/DD</TRANSACTIONTYPE>
+                            <BANKNAME>HDFC Bank</BANKNAME>
+                            <PAYMENTFAVOURING>Acme Traders</PAYMENTFAVOURING>
+                            <INSTRUMENTNUMBER>U1</INSTRUMENTNUMBER>
+                            <PAYMENTMODE>Transacted</PAYMENTMODE>
+                            <BANKPARTYNAME>Acme Traders</BANKPARTYNAME>
+                            <ISCONNECTEDPAYMENT>No</ISCONNECTEDPAYMENT>
+                            <AMOUNT>-2500.50</AMOUNT>
+                        </BANKALLOCATIONS.LIST>
+                        <BANKALLOCATIONS.LIST>
+                            <DATE>20261129</DATE>
+                            <INSTRUMENTDATE>20261129</INSTRUMENTDATE>
+                            <TRANSACTIONTYPE>Cheque/DD</TRANSACTIONTYPE>
+                            <BANKNAME>HDFC Bank</BANKNAME>
+                            <PAYMENTFAVOURING>Beta Stores</PAYMENTFAVOURING>
+                            <INSTRUMENTNUMBER/>
+                            <PAYMENTMODE>Transacted</PAYMENTMODE>
+                            <BANKPARTYNAME>Beta Stores</BANKPARTYNAME>
+                            <ISCONNECTEDPAYMENT>No</ISCONNECTEDPAYMENT>
+                            <AMOUNT>-1500.00</AMOUNT>
+                        </BANKALLOCATIONS.LIST>
+                    </ALLLEDGERENTRIES.LIST>
+                </VOUCHER>
+            </TALLYMESSAGE>
+        </DATA>
+    </BODY>
+</ENVELOPE>
+

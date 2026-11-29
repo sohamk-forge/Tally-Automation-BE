@@ -56,7 +56,29 @@ BUILD LEDGERS BY VOUCHER TYPE
 ====================================
 */
 
-function buildLedgers(voucher, amount) {
+// contra_vouchers.bill_allocations (jsonb) — pg normally returns an array,
+// but tolerate a JSON string. Empty / missing → null so the caller adds no
+// key and the payload (and XML) stays exactly as before.
+function parseBillAllocations(value, voucherId) {
+  if (value == null || value === "") return null;
+  let list = value;
+  if (typeof value === "string") {
+    try {
+      list = JSON.parse(value);
+    } catch {
+      throw new Error(`Voucher ${voucherId} has unreadable bill_allocations`);
+    }
+  }
+  return Array.isArray(list) && list.length ? list : null;
+}
+
+// Receipt party line only: attach that row's own bill allocations, if any.
+function withBillAllocations(line, voucher) {
+  const bills = parseBillAllocations(voucher.bill_allocations, voucher.id);
+  return bills ? { ...line, bill_allocations: bills } : line;
+}
+
+export function buildLedgers(voucher, amount) {
   if (voucher.voucher_type === "payment") {
     return [
       {
@@ -79,11 +101,11 @@ function buildLedgers(voucher, amount) {
 
   if (voucher.voucher_type === "receipt") {
     return [
-      {
+      withBillAllocations({
         ledger_name: voucher.party_ledger,
         amount: amount,
         is_positive: false
-      },
+      }, voucher),
       {
         ledger_name: voucher.bank_ledger,
         amount: -amount,
@@ -159,7 +181,7 @@ carries one bank allocation per row.
 ====================================
 */
 
-function buildClubLedgers(group) {
+export function buildClubLedgers(group) {
   const leader = group[0];
   if (!["payment", "receipt"].includes(leader.voucher_type)) {
     throw new Error(`Club ${leader.club_group_id}: only payment/receipt can be clubbed, got ${leader.voucher_type}`);
@@ -178,11 +200,13 @@ function buildClubLedgers(group) {
     }
     const amount = Number(v.amount);
     total += amount;
-    ledgers.push({
+    const partyLine = {
       ledger_name: v.party_ledger,
       amount: partySign * amount,
       is_positive: isPayment
-    });
+    };
+    // Receipt: each member's party line carries that member's own bills.
+    ledgers.push(isPayment ? partyLine : withBillAllocations(partyLine, v));
     allocations.push({
       bank_name: leader.bank_ledger,
       party_name: v.party_ledger,

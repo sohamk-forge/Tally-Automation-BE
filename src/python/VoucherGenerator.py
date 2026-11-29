@@ -106,6 +106,44 @@ class VoucherGenerator:
             "AMOUNT"
         ).text = f"{amount:.2f}"
 
+    def add_bill_allocations(
+        self,
+        parent,
+        allocations,
+        sign
+    ):
+
+        # Children in order NAME (omitted for On Account),
+        # BILLTYPE, AMOUNT.
+        for alloc in allocations:
+
+            bill_alloc = ET.SubElement(
+                parent,
+                "BILLALLOCATIONS.LIST"
+            )
+
+            bill_type = alloc["type"]
+
+            if bill_type != "On Account":
+
+                ET.SubElement(
+                    bill_alloc,
+                    "NAME"
+                ).text = alloc.get(
+                    "name",
+                    ""
+                )
+
+            ET.SubElement(
+                bill_alloc,
+                "BILLTYPE"
+            ).text = bill_type
+
+            ET.SubElement(
+                bill_alloc,
+                "AMOUNT"
+            ).text = f"{sign * abs(float(alloc['amount'])):.2f}"
+
     def generate_xml(self):
 
         root = ET.Element(
@@ -278,6 +316,20 @@ class VoucherGenerator:
                 f"{amount:.2f}"
             )
 
+            # Receipt party line: one BILLALLOCATIONS.LIST per
+            # bill line, signed like this line's AMOUNT.
+            if ledger.get(
+                "bill_allocations"
+            ):
+
+                self.add_bill_allocations(
+                    entry,
+                    ledger[
+                        "bill_allocations"
+                    ],
+                    -1 if amount < 0 else 1
+                )
+
             if ledger.get(
                 "bank_allocation"
             ):
@@ -314,17 +366,19 @@ class VoucherGenerator:
 # TAKE DATA FROM NODE
 # ==========================
 
-payload = json.loads(
-    sys.argv[1]
-)
+if __name__ == "__main__":
 
-generator = VoucherGenerator(
-    payload
-)
+    payload = json.loads(
+        sys.argv[1]
+    )
 
-xml_output = (
-    generator.generate_xml()
-)
+    generator = VoucherGenerator(
+        payload
+    )
 
-print(xml_output)
+    xml_output = (
+        generator.generate_xml()
+    )
+
+    print(xml_output)
 
