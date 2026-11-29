@@ -28,17 +28,31 @@ const upload = multer({
     fileSize: 10 * 1024 * 1024 // 10 MB max
   },
   fileFilter: (req, file, cb) => {
-    const allowed = [
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", // .xlsx
-      "application/vnd.ms-excel"                                            // .xls
-    ];
-    if (allowed.includes(file.mimetype)) {
-      cb(null, true);
-    } else {
-      cb(new Error("Only Excel files (.xlsx, .xls) are allowed"));
-    }
+    if (/\.(xlsx|xls)$/i.test(file.originalname || "")) cb(null, true);
+    else cb(new Error("INVALID_FORMAT"));
   }
 });
+
+// Excel only. Decided by extension (browsers on machines without Office send
+// .xlsx/.xls as application/octet-stream, so the mimetype is unreliable).
+// A rejected file gets a clean 415 JSON "Invalid format" instead of falling
+// through to Express's default HTML 500.
+const uploadExcelFile = (req, res, next) => {
+  upload.single("file")(req, res, (err) => {
+    if (err?.message === "INVALID_FORMAT") {
+      return res.status(415).json({
+        success: false,
+        message: "Invalid format. Only Excel files (.xlsx, .xls) are allowed."
+      });
+    }
+    if (err?.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({ success: false, message: "File is too large. Maximum size is 10 MB." });
+    }
+    if (err) return res.status(400).json({ success: false, message: err.message });
+    next();
+  });
+};
+
 
 /* =========================================
    BULK SALES UPLOAD
@@ -68,7 +82,7 @@ const upload = multer({
 router.post(
   "/bulk-sales-upload",
   verifySession(),
-  upload.single("file"),
+  uploadExcelFile,
   async (req, res) => {
 
     try {

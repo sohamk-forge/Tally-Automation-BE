@@ -28,14 +28,31 @@ const upload = multer({
   dest: UPLOAD_DIR,
   limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    const allowed = [
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      "application/vnd.ms-excel"
-    ];
-    if (allowed.includes(file.mimetype)) cb(null, true);
-    else cb(new Error("Only Excel files (.xlsx, .xls) are allowed"));
+    if (/\.(xlsx|xls)$/i.test(file.originalname || "")) cb(null, true);
+    else cb(new Error("INVALID_FORMAT"));
   }
 });
+
+// Excel only. Decided by extension (browsers on machines without Office send
+// .xlsx/.xls as application/octet-stream, so the mimetype is unreliable).
+// A rejected file gets a clean 415 JSON "Invalid format" instead of falling
+// through to Express's default HTML 500.
+const uploadExcelFile = (req, res, next) => {
+  upload.single("file")(req, res, (err) => {
+    if (err?.message === "INVALID_FORMAT") {
+      return res.status(415).json({
+        success: false,
+        message: "Invalid format. Only Excel files (.xlsx, .xls) are allowed."
+      });
+    }
+    if (err?.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({ success: false, message: "File is too large. Maximum size is 10 MB." });
+    }
+    if (err) return res.status(400).json({ success: false, message: err.message });
+    next();
+  });
+};
+
 
 // Scoped to this acting user's own pairing, not a bare global name match —
 // same fix/rationale as bulkSalesUpload.routes.js and invoices.routes.js.
@@ -150,7 +167,7 @@ async function savePurchaseExcelLedger(companyId, requested) {
 router.post(
   "/bulk-purchase-upload/purchase-report",
   verifySession(),
-  upload.single("file"),
+  uploadExcelFile,
   async (req, res) => {
     try {
       const userId = await getLocalUserId(req.session.getUserId());
@@ -246,7 +263,7 @@ router.post(
 router.post(
   "/bulk-purchase-upload/spare-statement",
   verifySession(),
-  upload.single("file"),
+  uploadExcelFile,
   async (req, res) => {
     try {
       const userId = await getLocalUserId(req.session.getUserId());

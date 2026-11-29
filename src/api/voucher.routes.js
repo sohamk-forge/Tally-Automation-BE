@@ -34,6 +34,7 @@ const upload = multer({
   fileFilter: (req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     if (ext === ".pdf") return cb(new Error("PDF_NOT_SUPPORTED"));
+    if (![".xlsx", ".xls", ".csv"].includes(ext)) return cb(new Error("INVALID_FORMAT"));
     cb(null, true);
   }
 });
@@ -624,6 +625,12 @@ router.post(
         return res.status(415).json({
           success: false,
           message: "PDF files are not supported. Please upload an Excel file (.xls or .xlsx)."
+        });
+      }
+      if (err?.message === "INVALID_FORMAT") {
+        return res.status(415).json({
+          success: false,
+          message: "Invalid format. Only Excel (.xlsx, .xls) or CSV bank statements are allowed."
         });
       }
       if (err) return res.status(400).json({ success: false, message: err.message });
