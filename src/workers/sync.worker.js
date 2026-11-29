@@ -346,7 +346,7 @@ const worker = new Worker(
       // type is numbered (voucher types). Everything pushed later depends on both.
       { label: "COMPANY DETAILS", path: "/api/sync/company-details", calls: 2 },
       { label: "VOUCHER TYPES", path: "/api/sync/voucher-types-sync" },
-      { label: "ALL LEDGERS", path: "/api/sync/all-ledgers-sync", calls: 2 },
+      { label: "ALL LEDGERS", path: "/api/sync/all-ledgers-sync", calls: 3 }, // ledgers, groups, outstanding bills
       { label: "BANK ACCOUNTS", path: "/api/sync/group-summary-bank" },
       { label: "STOCK GROUP GST DETAILS", path: "/api/sync/stock-group-gst-sync" },
       { label: "STOCK GROUP SUMMARY", path: "/api/sync/stock-group-summary-sync" },

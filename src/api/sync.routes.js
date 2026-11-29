@@ -35,7 +35,7 @@ import { parseTallyAmount } from "../utils/tallyAmount.js";
 import { computeProfitLoss } from "../services/profitLossCalc.js";
 import { adoptPushedLedgerRow } from "../services/masterUpsert.service.js";
 import { bulkSyncLedgers } from "../services/bulkLedgerSync.service.js";
-import { syncPartyBills } from "../services/partyBills.service.js";
+import { syncPartyBills, isBillwiseOn, writeLedgerBillwiseFlags } from "../services/partyBills.service.js";
 import { parseVouchersIsolated, recoverCorruptVouchers } from "../services/voucherParse.service.js";
 import { isTransientDbError, sleepMs, withDbRetry } from "../utils/transientDbError.js";
     import {
@@ -739,11 +739,7 @@ router.get("/ledgers", async (req, res) => {
             gstNumber = ledger?.PARTYGSTIN
               ? (typeof ledger.PARTYGSTIN === "object" ? ledger.PARTYGSTIN?._ || null : String(ledger.PARTYGSTIN).trim())
               : null;
-            const billwiseRaw = ledger?.ISBILLWISEON;
-            const billwiseText = billwiseRaw && typeof billwiseRaw === "object"
-              ? billwiseRaw._ ?? billwiseRaw["#text"] ?? ""
-              : billwiseRaw ?? "";
-            isBillwise = String(billwiseText).trim().toLowerCase() === "yes";
+            isBillwise = isBillwiseOn(ledger?.ISBILLWISEON);
 
             if (!gstNumber) {
               gstNumber =
@@ -3022,6 +3018,7 @@ router.get("/all-ledgers-sync", async (req, res) => {
     // runs the original row-by-row writes instead (identical results, many more round trips).
     const useLegacyRowWrites = process.env.SYNC_LEGACY_ROW_WRITES === "true";
     const ledgerRecords = [];
+    const billwiseFlags = []; // ISBILLWISEON per ledger -> app_test.ledgers.is_billwise
 
     for (const ledger of list) {
       let rawLedgerName =
@@ -3039,6 +3036,12 @@ router.get("/all-ledgers-sync", async (req, res) => {
       if (originalGuid && REAL_TALLY_GUID_PATTERN.test(guid)) syncedLedgerGuids.add(guid.toLowerCase());
       const masterId = ledger?.MASTERID || ledger?.$?.MASTERID || null;
       const alterId = ledger?.ALTERID || ledger?.$?.ALTERID || null;
+      billwiseFlags.push({
+        name: ledgerName,
+        guid: originalGuid && REAL_TALLY_GUID_PATTERN.test(guid) ? guid : null,
+        masterId,
+        isBillwise: isBillwiseOn(ledger?.ISBILLWISEON)
+      });
 
       const openingBalance = cleanBalance(ledger?.OPENINGBALANCE);
       const closingBalance = cleanBalance(ledger?.CLOSINGBALANCE);
@@ -3169,14 +3172,45 @@ router.get("/all-ledgers-sync", async (req, res) => {
       client, "app_test.all_ledger_details", "ledger_name", companyId, syncedLedgerNames, syncedLedgerGuids
     );
 
+    // Bill-wise flags and outstanding bills are extras: a failure in either is
+    // reported as a warning and does not fail the ledger sync.
+    const warnings = [];
+    let billwise = null;
+    await client.query("SAVEPOINT sp_billwise_flags");
+    try {
+      billwise = await writeLedgerBillwiseFlags(client, companyId, company, billwiseFlags);
+      await client.query("RELEASE SAVEPOINT sp_billwise_flags");
+    } catch (flagErr) {
+      await client.query("ROLLBACK TO SAVEPOINT sp_billwise_flags");
+      console.log("⚠️ ALL LEDGERS SYNC: bill-wise flags not written:", flagErr.message);
+      warnings.push(`Bill-wise flags were not saved: ${flagErr.message}`);
+    }
+
     await client.query("COMMIT");
+    client.release();
+    client = null; // released before the bills request, so no connection is held while Tally works
+
+    let bills = null;
+    try {
+      bills = await syncPartyBills(companyId, company, userId);
+    } catch (billsErr) {
+      console.log("⚠️ ALL LEDGERS SYNC: party bills sync failed:", billsErr.message);
+      warnings.push(`Outstanding bills were not synced: ${billsErr.message}`);
+    }
 
     return res.status(200).json({
       status: "success",
       source: "tally",
       message: "All ledger details synced successfully",
       company,
-      summary: { total_found: list.length, inserted, updated, ignored, soft_deleted: softDeleted, restored, primary_group_updated: primaryGroupUpdated, group_hierarchy_loaded: !!groupHierarchy },
+      summary: {
+        total_found: list.length, inserted, updated, ignored, soft_deleted: softDeleted, restored,
+        primary_group_updated: primaryGroupUpdated, group_hierarchy_loaded: !!groupHierarchy,
+        billwise_ledgers: billwiseFlags.filter((f) => f.isBillwise).length,
+        billwise_flags_written: billwise ? billwise.updated + billwise.inserted : null,
+        bills_synced: bills ? bills.count : null
+      },
+      ...(warnings.length ? { warnings } : {}),
       samples: { inserted: insertedLedgers.slice(0, 5), updated: updatedLedgers.slice(0, 5) },
       data_summary: {
         with_gst: insertedLedgers.filter(l => l.gst_number).length + updatedLedgers.filter(l => l.gst_number).length,

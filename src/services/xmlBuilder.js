@@ -1409,7 +1409,9 @@ export const getAllLedgersXML = (company) => {
 
               GUID,
               MASTERID,
-              ALTERID
+              ALTERID,
+
+              ISBILLWISEON
 
             </FETCH>
 

@@ -14,6 +14,9 @@ const text = (value) => {
   return String(value).trim();
 };
 
+/** Tally's ISBILLWISEON value ("Yes"/"No", possibly in {_:…} / {"#text":…} form) -> boolean. */
+export const isBillwiseOn = (value) => text(value).toLowerCase() === "yes";
+
 /** Tally YYYYMMDD -> YYYY-MM-DD; anything else -> null. */
 const isoDate = (value) => {
   const s = text(value);
@@ -47,6 +50,47 @@ export function parseBillsResponse(parsed) {
     });
   }
   return rows;
+}
+
+/**
+ * Write ISBILLWISEON into app_test.ledgers.is_billwise for one company, on the
+ * caller's client/transaction. flags: [{ name, guid, masterId, isBillwise }].
+ * Rows matching (company_id, name) are updated. A name with no row yet gets a
+ * minimal row, but only when it has a real Tally GUID (the key the /ledgers
+ * sync matches on) not already used by another row.
+ */
+export async function writeLedgerBillwiseFlags(client, companyId, company, flags) {
+  const CHUNK = 1000;
+  let updated = 0, inserted = 0;
+  for (let i = 0; i < flags.length; i += CHUNK) {
+    const chunk = JSON.stringify(
+      flags.slice(i, i + CHUNK).map((f) => ({
+        name: f.name,
+        guid: f.guid || null,
+        master_id: f.masterId ? String(f.masterId) : null,
+        is_billwise: !!f.isBillwise,
+      })),
+    );
+    const up = await client.query(
+      `UPDATE app_test.ledgers l
+          SET is_billwise = x.is_billwise, updated_at = NOW()
+         FROM jsonb_to_recordset($1::jsonb) AS x(name text, guid text, master_id text, is_billwise boolean)
+        WHERE l.company_id = $2 AND l.name = x.name AND l.is_billwise IS DISTINCT FROM x.is_billwise`,
+      [chunk, companyId],
+    );
+    const ins = await client.query(
+      `INSERT INTO app_test.ledgers (company_id, company_name, name, guid, master_id, is_billwise, created_at, updated_at)
+       SELECT DISTINCT ON (x.name) $2::int, $3::text, x.name, x.guid, x.master_id::bigint, x.is_billwise, NOW(), NOW()
+         FROM jsonb_to_recordset($1::jsonb) AS x(name text, guid text, master_id text, is_billwise boolean)
+        WHERE x.guid IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM app_test.ledgers l WHERE l.company_id = $2 AND l.name = x.name)
+          AND NOT EXISTS (SELECT 1 FROM app_test.ledgers l WHERE l.guid = x.guid)`,
+      [chunk, companyId, company],
+    );
+    updated += up.rowCount;
+    inserted += ins.rowCount;
+  }
+  return { updated, inserted };
 }
 
 /**

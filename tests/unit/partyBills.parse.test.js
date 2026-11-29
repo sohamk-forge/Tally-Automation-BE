@@ -88,3 +88,23 @@ describe("bulk outstanding bills filter", () => {
     expect(xml).not.toContain("$Parent:Ledger:$Parent");
   });
 });
+
+describe("isBillwiseOn", () => {
+  it("reads Tally's ISBILLWISEON in every parsed form", async () => {
+    const { isBillwiseOn } = await import("../../src/services/partyBills.service.js");
+    expect(isBillwiseOn("Yes")).toBe(true);
+    expect(isBillwiseOn(" yes ")).toBe(true);
+    expect(isBillwiseOn({ _: "Yes" })).toBe(true);
+    expect(isBillwiseOn({ "#text": "Yes" })).toBe(true);
+    expect(isBillwiseOn("No")).toBe(false);
+    expect(isBillwiseOn(undefined)).toBe(false);
+    expect(isBillwiseOn("")).toBe(false);
+  });
+});
+
+describe("all-ledgers sync request", () => {
+  it("fetches ISBILLWISEON", async () => {
+    const { getAllLedgersXML } = await import("../../src/services/xmlBuilder.js");
+    expect(getAllLedgersXML("Acme")).toContain("ISBILLWISEON");
+  });
+});
