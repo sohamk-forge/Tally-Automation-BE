@@ -107,3 +107,102 @@ export async function syncPartyBills(companyId, company, userId, ledgerName) {
   }
   return { count: rows.length };
 }
+
+/* ── Pending bills shown on the receipt screen ─────────────────────────── */
+
+/** contra_vouchers statuses that mean "queued for or already in Tally". */
+export const OWN_PUSH_STATUSES = ["PENDING", "PENDING_CONNECTOR", "SUCCESS"];
+
+const toCents = (n) => Math.round(Number(n) * 100);
+
+/**
+ * Agst Ref lines ({name, amount}) out of a list of bill_allocations arrays.
+ * New Ref / Advance / On Account lines don't settle an existing bill.
+ */
+export function agstRefLines(allocationArrays) {
+  const out = [];
+  for (const allocs of allocationArrays || []) {
+    if (!Array.isArray(allocs)) continue;
+    for (const line of allocs) {
+      if (line?.type !== "Agst Ref" || !line.name) continue;
+      const amount = Number(line.amount);
+      if (!Number.isFinite(amount)) continue;
+      out.push({ name: String(line.name), amount });
+    }
+  }
+  return out;
+}
+
+/**
+ * Bills with our own not-yet-synced Agst Ref amounts subtracted by bill name.
+ * Pushes for unknown bills are ignored; a bill never goes below 0 and is kept
+ * at 0 rather than dropped. Pure: returns new objects.
+ */
+export function applyOwnPushes(bills, pushedAllocs) {
+  const pushedCents = new Map();
+  for (const p of pushedAllocs || []) {
+    pushedCents.set(p.name, (pushedCents.get(p.name) || 0) + toCents(p.amount));
+  }
+  return (bills || []).map((b) => {
+    const minus = pushedCents.get(b.bill_name);
+    if (!minus) return { ...b };
+    return { ...b, pending_amount: Math.max(0, toCents(b.pending_amount) - minus) / 100 };
+  });
+}
+
+/**
+ * Pending bills of one party ledger: last synced balances minus Agst Ref
+ * amounts we queued/pushed after that sync. Sorted by bill_date ascending.
+ */
+export async function getPendingBills(companyId, ledgerName) {
+  const { default: pool } = await import("../db/index.js");
+
+  const flag = await pool.query(
+    `SELECT COALESCE(bool_or(is_billwise), false) AS is_billwise
+       FROM app_test.all_ledger_details
+      WHERE company_id = $1 AND ledger_name = $2`,
+    [companyId, ledgerName],
+  );
+  const is_billwise = flag.rows[0]?.is_billwise === true;
+
+  const { rows } = await pool.query(
+    `SELECT bill_name,
+            to_char(bill_date, 'YYYY-MM-DD') AS bill_date,
+            to_char(due_date, 'YYYY-MM-DD') AS due_date,
+            pending_amount,
+            synced_at
+       FROM app_test.party_bills
+      WHERE company_id = $1 AND party_ledger_name = $2
+      ORDER BY bill_date ASC NULLS LAST, bill_name ASC`,
+    [companyId, ledgerName],
+  );
+  if (rows.length === 0) return { is_billwise, synced_at: null, bills: [] };
+
+  const syncedAt = rows.reduce(
+    (min, r) => (min === null || new Date(r.synced_at) < min ? new Date(r.synced_at) : min),
+    null,
+  );
+
+  const pushes = await pool.query(
+    `SELECT bill_allocations
+       FROM app_test.contra_vouchers
+      WHERE company_id = $1
+        AND party_ledger = $2
+        AND bill_allocations IS NOT NULL
+        AND status = ANY($3::text[])
+        AND updated_at > $4`,
+    [companyId, ledgerName, OWN_PUSH_STATUSES, syncedAt],
+  );
+
+  const bills = applyOwnPushes(
+    rows.map((r) => ({
+      bill_name: r.bill_name,
+      bill_date: r.bill_date,
+      due_date: r.due_date,
+      pending_amount: Number(r.pending_amount),
+    })),
+    agstRefLines(pushes.rows.map((r) => r.bill_allocations)),
+  );
+
+  return { is_billwise, synced_at: syncedAt.toISOString(), bills };
+}
