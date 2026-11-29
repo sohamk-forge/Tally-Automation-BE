@@ -139,34 +139,60 @@ describe("assignPartyLedger bill allocations", () => {
     for (const u of ups) expect(u.params[7]).toBeNull();
   });
 
-  it("validates a clubbed receipt against the club total (4000 + 6000 -> 10000 ok)", async () => {
+  it("stores each split part's own allocations on its own row", async () => {
     h.rows["21"] = row(21, 4000, { split_parent_id: "20" });
     h.rows["22"] = row(22, 6000, { split_parent_id: "20" });
-    const allocs = [{ type: "Agst Ref", name: "INV-101", amount: 10000 }];
+    const a21 = [{ type: "Agst Ref", name: "INV-101", amount: 4000 }];
+    const a22 = [{ type: "Agst Ref", name: "INV-105", amount: 2500 }, { type: "On Account", amount: 3500 }];
     const { status, body } = await assignPartyLedger([
-      { id: 21, party_ledger: "Acme", voucher_type: "receipt", bill_allocations: allocs },
-      { id: 22, party_ledger: "Acme", voucher_type: "receipt" },
+      { id: 21, party_ledger: "Acme", voucher_type: "receipt", bill_allocations: a21 },
+      { id: 22, party_ledger: "Beta", voucher_type: "receipt", bill_allocations: a22 },
     ], true, "user-1");
 
     expect(status).toBe(200);
     expect(body.queued).toEqual(["21", "22"]);
     const ups = clubUpdates();
-    expect(ups).toHaveLength(2);
-    // Stored once, on the leader (the row the worker builds the voucher from).
-    expect(JSON.parse(ups[0].params[6])).toEqual(allocs);
+    expect(ups.map(u => u.params[5])).toEqual(["21", "22"]);
+    expect(JSON.parse(ups[0].params[6])).toEqual(a21);
+    expect(JSON.parse(ups[1].params[6])).toEqual(a22);
+  });
+
+  it("stores null on a member that sent no allocations", async () => {
+    h.rows["21"] = row(21, 4000, { split_parent_id: "20" });
+    h.rows["22"] = row(22, 6000, { split_parent_id: "20" });
+    await assignPartyLedger([
+      { id: 21, party_ledger: "Acme", voucher_type: "receipt", bill_allocations: [{ type: "On Account", amount: 4000 }] },
+      { id: 22, party_ledger: "Acme", voucher_type: "receipt" },
+    ], true, "user-1");
+    const ups = clubUpdates();
     expect(ups[1].params[6]).toBeNull();
   });
 
-  it("rejects a clubbed receipt whose allocations match only one row's amount", async () => {
+  it("rejects the whole group when one member's allocations are wrong", async () => {
     h.rows["21"] = row(21, 4000, { split_parent_id: "20" });
     h.rows["22"] = row(22, 6000, { split_parent_id: "20" });
     const { body } = await assignPartyLedger([
       { id: 21, party_ledger: "Acme", voucher_type: "receipt", bill_allocations: [{ type: "On Account", amount: 4000 }] },
-      { id: 22, party_ledger: "Acme", voucher_type: "receipt" },
+      // Club total, not this row's own 6000 -> wrong.
+      { id: 22, party_ledger: "Acme", voucher_type: "receipt", bill_allocations: [{ type: "On Account", amount: 10000 }] },
     ], true, "user-1");
 
     expect(body.invalid.map(i => i.id)).toEqual([21, 22]);
-    expect(body.invalid[0].reason).toMatch(/must equal the receipt amount 10000\.00/);
+    for (const i of body.invalid) expect(i.reason).toMatch(/Transaction 22: .*must equal the receipt amount 6000\.00/);
     expect(clubUpdates()).toHaveLength(0);
+    expect(safeEnqueueVoucher).not.toHaveBeenCalled();
+  });
+
+  it("allows split parts that settle the same bill", async () => {
+    h.rows["21"] = row(21, 4000, { split_parent_id: "20" });
+    h.rows["22"] = row(22, 6000, { split_parent_id: "20" });
+    const { body } = await assignPartyLedger([
+      { id: 21, party_ledger: "Acme", voucher_type: "receipt", bill_allocations: [{ type: "Agst Ref", name: "INV-101", amount: 4000 }] },
+      { id: 22, party_ledger: "Acme", voucher_type: "receipt", bill_allocations: [{ type: "Agst Ref", name: "INV-101", amount: 6000 }] },
+    ], true, "user-1");
+
+    expect(body.invalid).toEqual([]);
+    expect(body.queued).toEqual(["21", "22"]);
+    expect(clubUpdates().map(u => JSON.parse(u.params[6])[0].name)).toEqual(["INV-101", "INV-101"]);
   });
 });

@@ -1770,28 +1770,23 @@ async function clubVoucherRows(rawItems, forcePushFlag, userId) {
   const clubGroupId = randomUUID();
   const leaderId = rows[0].id;
 
-  // Bill allocations of a clubbed receipt cover the ONE voucher the worker
-  // builds, so they are checked against the club's combined amount (from the
-  // DB rows) and stored once, on the leader. Lines sent on several items are
-  // taken together (e.g. each split part's own lines).
-  let leaderAllocationsJson = null;
-  const allocItems = items.filter(v => hasBillAllocations(v.bill_allocations));
-  if (allocItems.length) {
+  // Bill allocations are per row: the worker writes one party line per
+  // member for that member's own amount, so each member's lines are checked
+  // against ITS amount in the DB and stored on ITS row. One bad member
+  // rejects the whole group (never push half a voucher).
+  const allocsById = new Map(items.map(v => [String(Number(v.id)), v.bill_allocations]));
+  const allocationsJsonById = new Map();
+  for (const r of rows) {
+    const allocs = allocsById.get(String(r.id));
+    if (!hasBillAllocations(allocs)) continue;
     if (voucherType !== "receipt") {
       return resp(400, { success: false, message: BILL_ALLOCATIONS_RECEIPT_ONLY });
     }
-    if (new Set(ledgerById.values()).size > 1) {
-      return resp(400, { success: false, message: "Bill allocations need every clubbed transaction on the same party ledger" });
-    }
-    if (allocItems.some(v => !Array.isArray(v.bill_allocations))) {
-      return resp(400, { success: false, message: "Bill allocations must be a list" });
-    }
-    const totalPaise = rows.reduce((s, r) => s + Math.round(Number(r.amount) * 100), 0);
-    const check = validateBillAllocations(allocItems.flatMap(v => v.bill_allocations), totalPaise / 100);
+    const check = validateBillAllocations(allocs, r.amount);
     if (!check.ok) {
-      return resp(400, { success: false, message: check.error });
+      return resp(400, { success: false, message: `Transaction ${r.id}: ${check.error}` });
     }
-    leaderAllocationsJson = JSON.stringify(check.allocations);
+    allocationsJsonById.set(String(r.id), JSON.stringify(check.allocations));
   }
 
   // Assign ledgers + group in one transaction so a half-built club can't
@@ -1816,7 +1811,7 @@ async function clubVoucherRows(rawItems, forcePushFlag, userId) {
          WHERE id = $6
          RETURNING *`,
         [ledgerById.get(String(r.id)), voucherType, forcePushFlag, userId, clubGroupId, r.id,
-         String(r.id) === String(leaderId) ? leaderAllocationsJson : null]
+         allocationsJsonById.get(String(r.id)) ?? null]
       );
       updated.push(u.rows[0]);
     }
