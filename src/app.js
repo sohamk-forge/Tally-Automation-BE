@@ -222,6 +222,8 @@ import voucherPdfRoutes from "./api/voucherPdf.routes.js";
 import customerOnboardingRoutes
   from "./api/customerOnboarding.routes.js";
 
+import vehicleModelRoutes from "./api/vehicleModel.routes.js";
+
 
 import invitesRoutes
  from "./api/invites.routes.js";
@@ -696,6 +698,12 @@ app.use(
   "/api/customers",
   ...requireSessionAndCompany(),
   customerOnboardingRoutes
+);
+
+app.use(
+    "/api/vehicle-models",
+    ...requireSessionAndCompany(),
+    vehicleModelRoutes
 );
 
 app.use("/api/v1/proforma", ...requireSessionAndCompany(), proformaRoutes);
