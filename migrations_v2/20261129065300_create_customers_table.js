@@ -20,7 +20,7 @@ export async function up(knex) {
 
     table.text("mobile").notNullable();
 
-    table.date("dob").nullable();
+    table.date("dob").notNullable();
 
     table.text("gender").nullable();
 
