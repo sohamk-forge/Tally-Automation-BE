@@ -25,6 +25,7 @@
             getCompanyDetailsXML,
             getCompanyGSTDetailsXML,
             getGodownsXML,
+            getGodownStockXML,
             getVoucherTypesXML,
             getSalesGroupXML, getPurchaseGroupXML,getSalesInvoiceDetailsXML ,
         
@@ -3443,6 +3444,230 @@ router.get("/godown-sync", async (req, res) => {
   } catch (err) {
     if (client) await client.query("ROLLBACK").catch(() => {});
     console.log("❌ GODOWN SYNC ERROR:", err.message);
+    return res.status(500).json({ status: "error", message: err.message });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+/* ===================================================
+  GODOWN STOCK SYNC
+  Closing qty/value of each item in each godown. Runs after GODOWNS, asking
+  Tally once per synced godown; the company's rows are replaced in one
+  transaction so a stale item never lingers in a godown.
+=================================================== */
+// One row per (godown, item): a name repeated in Tally's output (or differing
+// only by case) is summed so the unique key never trips.
+const mergeGodownRows = (rows) => {
+  const byKey = new Map();
+  for (const r of rows) {
+    const key = `${r.godownName.toLowerCase()}|${r.itemName.toLowerCase()}`;
+    const prev = byKey.get(key);
+    if (prev) {
+      prev.qty += r.qty;
+      prev.value += r.value;
+      prev.rate = prev.qty ? prev.value / prev.qty : prev.rate;
+    } else {
+      byKey.set(key, {
+        godown_name: r.godownName, item_name: r.itemName, unit: r.unit, qty: r.qty, rate: r.rate, value: r.value,
+        is_group: Boolean(r.isGroup), stock_group: r.stockGroup || null,
+      });
+    }
+  }
+  return [...byKey.values()];
+};
+
+router.get("/godown-stock-sync", async (req, res) => {
+  const company = req.query.company;
+  if (!company) return res.status(400).json({ status: "error", message: "company query parameter required" });
+
+  let client = null;
+
+  try {
+    const userId = await requireUser(req, res);
+    if (!userId) return;
+
+    const companyId = await getCompanyId(userId, company, pool, req.query.companyId);
+    if (!companyId) throw new Error("Company not found");
+
+    const owns = await userOwnsCompany(userId, companyId, pool);
+    if (!owns) {
+      return res.status(403).json({ status: "error", message: "This company is not paired with your account." });
+    }
+
+    const godowns = (await pool.query(
+      `SELECT godown_name FROM app_test.godown_details WHERE company_id = $1 ORDER BY godown_name`,
+      [companyId]
+    )).rows.map((r) => r.godown_name);
+
+    // A company with a single godown holds all its stock there, so the item
+    // master (synced just before, by STOCK GROUP SUMMARY) already has every
+    // figure: no Tally request is needed. Otherwise one request: Tally's
+    // Godown Summary report. Its rows come in order as <DSPACCNAME> (name) +
+    // <DSPSTKINFO> (qty/rate/value) pairs: a godown row, then that godown's
+    // stock groups and ungrouped items.
+    const singleGodown = godowns.length === 1;
+    const responseXML = singleGodown
+      ? ""
+      : await sendToTallyViaConnector(companyId, getGodownStockXML(company), "sync", userId);
+    const decode = (s) => String(s ?? "")
+      .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&")
+      .trim();
+    const tag = (block, name) => decode(block.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`))?.[1]);
+    const pairRe = /<DSPACCNAME>([\s\S]*?)<\/DSPACCNAME>\s*<DSPSTKINFO>([\s\S]*?)<\/DSPSTKINFO>/g;
+
+    // The report is flat (godown, group, its items, next group...), so tell
+    // lines apart by name: stock groups and each item's group come from the
+    // synced item master; an item not in the master falls under the last group.
+    const master = (await pool.query(
+      `SELECT DISTINCT ON (LOWER(TRIM(item_name))) item_name, group_name, unit,
+              quantity::float AS quantity, stock_value::float AS stock_value
+         FROM app_test.stock_group_summary
+        WHERE company_id = $1 AND deleted_at IS NULL
+        ORDER BY LOWER(TRIM(item_name)), id DESC`,
+      [companyId]
+    )).rows;
+    // Names are matched ignoring case and repeated spaces (the master and the
+    // report don't always space a name the same way).
+    const nameKey = (s) => String(s || "").trim().replace(/\s+/g, " ").toLowerCase();
+    const itemGroup = new Map(master.map((r) => [nameKey(r.item_name), r.group_name || null]));
+    const groupNames = new Set(master.map((r) => nameKey(r.group_name)).filter(Boolean));
+
+    const godownKeys = new Map(godowns.map((g) => [nameKey(g), g]));
+    const rows = [];
+    let currentGodown = null;
+    let currentGroup = null;
+    // Exploding every level also lists each item's batches right under it
+    // (same columns, adding up to the item). Track what the last item still
+    // has unaccounted for so its batch lines are skipped, not counted twice.
+    let batchLeft = null;
+    for (const [, nameBlock, infoBlock] of String(responseXML || "").matchAll(pairRe)) {
+      const name = tag(nameBlock, "DSPDISPNAME");
+      if (!name) continue;
+      const key = nameKey(name);
+      // "90 oth" -> 90 + "oth"; blank for value-only lines such as Labour.
+      const qtyText = tag(infoBlock, "DSPCLQTY");
+      const qty = parseFloat(qtyText.replace(/,/g, "")) || 0;
+      const rawValue = parseFloat(tag(infoBlock, "DSPCLAMTA").replace(/,/g, "")) || 0;
+
+      const godown = godownKeys.get(key);
+      if (godown) { currentGodown = godown; currentGroup = null; batchLeft = null; continue; }
+      if (!currentGodown) continue;
+      const isGroup = groupNames.has(key) && !itemGroup.has(key);
+      const isKnownItem = itemGroup.has(key);
+      if (!isGroup && !isKnownItem && batchLeft &&
+          (Math.abs(batchLeft.qty) > 0.0001 || Math.abs(batchLeft.value) > 0.005)) {
+        batchLeft.qty -= qty;
+        batchLeft.value -= rawValue;
+        continue;
+      }
+      batchLeft = isGroup ? null : { qty, value: rawValue };
+      if (isGroup) currentGroup = name;
+      const stockGroup = isGroup ? null
+        : isKnownItem ? itemGroup.get(key)
+        : currentGroup;
+      if (qty === 0 && rawValue === 0) continue;
+      rows.push({
+        godownName: currentGodown,
+        itemName: name,
+        isGroup,
+        stockGroup,
+        unit: qtyText.replace(/^[-\d.,\s]+/, "").trim() || null,
+        qty,
+        rate: parseFloat(tag(infoBlock, "DSPCLRATE").replace(/,/g, "")) || 0,
+        // Tally exports stock value with the opposite sign; flip it so it
+        // reads like the Tally screen ((-) for negative stock).
+        value: -rawValue,
+      });
+    }
+
+    if (singleGodown) {
+      // Same shape the report gives: each stock group with its total value,
+      // then its items; items outside any group ("Primary") stand on their own.
+      // The master already uses the Tally-screen sign, so no flip here.
+      const only = godowns[0];
+      const isTopLevel = (g) => !g || nameKey(g) === "primary";
+      const groupTotals = new Map();
+      const items = [];
+      for (const r of master) {
+        const qty = Number(r.quantity) || 0;
+        const value = Number(r.stock_value) || 0;
+        if (qty === 0 && value === 0) continue;
+        const group = isTopLevel(r.group_name) ? null : r.group_name;
+        items.push({
+          godownName: only, itemName: r.item_name, isGroup: false, stockGroup: group,
+          unit: r.unit || null, qty, rate: qty ? Math.abs(value / qty) : 0, value,
+        });
+        if (group) groupTotals.set(group, (groupTotals.get(group) || 0) + value);
+      }
+      const byName = (a, b) => a.localeCompare(b, "en", { sensitivity: "base" });
+      for (const g of [...groupTotals.keys()].sort(byName)) {
+        rows.push({ godownName: only, itemName: g, isGroup: true, stockGroup: null, unit: null, qty: 0, rate: 0, value: groupTotals.get(g) });
+      }
+      rows.push(...items.sort((a, b) => byName(a.itemName, b.itemName)));
+    }
+    const failed = [];
+
+    client = await pool.connect();
+    await client.query("BEGIN");
+    await client.query(
+      failed.length
+        ? `DELETE FROM app_test.stock_godown_balance WHERE company_id = $1 AND NOT (godown_name = ANY($2::text[]))`
+        : `DELETE FROM app_test.stock_godown_balance WHERE company_id = $1`,
+      failed.length ? [companyId, failed] : [companyId]
+    );
+    if (rows.length) {
+      await client.query(
+        `INSERT INTO app_test.stock_godown_balance
+           (company_id, company_name, godown_name, item_name, unit, closing_qty, closing_rate, closing_value, is_group, stock_group, synced_at)
+         SELECT $1, $2, r.godown_name, r.item_name, r.unit, r.qty, r.rate, r.value, r.is_group, r.stock_group, NOW()
+         FROM jsonb_to_recordset($3::jsonb) AS r(godown_name text, item_name text, unit text, qty numeric, rate numeric, value numeric, is_group boolean, stock_group text)`,
+        [companyId, company, JSON.stringify(mergeGodownRows(rows))]
+      );
+    }
+    await client.query("COMMIT");
+
+    // Cross-check: all godowns together must hold the same stock value as the
+    // item master (company-wide closing value). Top-level lines only (group
+    // totals + ungrouped items), so items inside a group aren't added twice.
+    // A gap means the report was read wrongly (e.g. a batch taken as an item);
+    // it is logged and returned, never blocks the sync.
+    const groupKeys = new Set(rows.filter((r) => r.isGroup).map((r) => `${nameKey(r.godownName)}|${nameKey(r.itemName)}`));
+    const godownTotal = rows
+      .filter((r) => r.isGroup || !r.stockGroup || !groupKeys.has(`${nameKey(r.godownName)}|${nameKey(r.stockGroup)}`))
+      .reduce((s, r) => s + r.value, 0);
+    const masterTotal = Number((await pool.query(
+      `SELECT COALESCE(SUM(stock_value), 0) AS total FROM (
+         SELECT DISTINCT ON (LOWER(TRIM(item_name))) stock_value
+           FROM app_test.stock_group_summary
+          WHERE company_id = $1 AND deleted_at IS NULL
+          ORDER BY LOWER(TRIM(item_name)), id DESC) t`,
+      [companyId]
+    )).rows[0].total);
+    const difference = Math.round((godownTotal - masterTotal) * 100) / 100;
+    const totalsMatch = Math.abs(difference) < 0.05;
+    if (!totalsMatch) {
+      console.log(`⚠️ GODOWN STOCK (${company}): godown total ${godownTotal.toFixed(2)} vs item master ${masterTotal.toFixed(2)} (difference ${difference.toFixed(2)})`);
+    }
+
+    return res.status(200).json({
+      status: "success",
+      source: "tally",
+      message: failed.length ? `Godown stock synced; ${failed.length} godown(s) failed` : "Godown stock synced successfully",
+      company,
+      summary: {
+        godowns: godowns.length, failed, rows: rows.length,
+        totals_check: {
+          godown_total: Math.round(godownTotal * 100) / 100,
+          item_master_total: Math.round(masterTotal * 100) / 100,
+          difference,
+          match: totalsMatch,
+        },
+      },
+    });
+  } catch (err) {
+    if (client) await client.query("ROLLBACK").catch(() => {});
+    console.log("❌ GODOWN STOCK SYNC ERROR:", err.message);
     return res.status(500).json({ status: "error", message: err.message });
   } finally {
     if (client) client.release();

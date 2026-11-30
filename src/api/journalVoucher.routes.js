@@ -427,4 +427,40 @@ if (voucher_date < periodStart || voucher_date > periodEnd) {
   }
 });
 
+// Status of a pushed journal voucher, polled by the form until Tally answers.
+router.get("/push/journal-voucher/:id/status", async (req, res) => {
+  try {
+    const userId = await resolveUserId(req);
+    const id = Number(req.params.id);
+    if (!userId || !Number.isInteger(id)) return badRequest(res, "Invalid voucher id");
+
+    const { rows } = await pool.query(
+      `
+      SELECT id, status, voucher_number, error_message, tally_response
+      FROM ${DB_SCHEMA}.push_journal_vouchers
+      WHERE id = $1 AND created_by = $2
+      `,
+      [id, userId]
+    );
+    if (!rows.length) return res.status(404).json({ success: false, message: "Voucher not found" });
+
+    const v = rows[0];
+    // Tally's import response carries the new voucher's id; numbers it assigns
+    // itself aren't echoed back, so fall back to that id.
+    const lastVchId = /<LASTVCHID>\s*(\d+)\s*<\/LASTVCHID>/i.exec(v.tally_response || "")?.[1];
+
+    return res.json({
+      success: true,
+      voucherId: v.id,
+      status: v.status,
+      voucherNumber: v.voucher_number || null,
+      tallyVoucherId: lastVchId && lastVchId !== "0" ? lastVchId : null,
+      errorMessage: v.error_message || null
+    });
+  } catch (error) {
+    console.error("Journal voucher status error:", error);
+    return res.status(500).json({ success: false, message: "Failed to read voucher status" });
+  }
+});
+
 export default router;

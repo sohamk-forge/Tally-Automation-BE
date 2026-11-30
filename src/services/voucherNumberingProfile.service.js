@@ -10,7 +10,7 @@ import { normalizeNumbering } from "./companyProfileRules.js";
   The setting says what Tally allows; the vouchers show what people really do.
 */
 
-const REPORT_BASES = ["sales", "purchase", "receipt", "payment", "contra", "journal"];
+const REPORT_BASES = ["sales", "purchase", "receipt", "payment", "contra", "journal", "stock journal"];
 
 function parse(str) {
   const s = String(str ?? "").trim();

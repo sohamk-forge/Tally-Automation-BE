@@ -4,6 +4,7 @@ import { DB_SCHEMA } from "../config/db.js";
 import { resolveUserId } from "../utils/resolveUserId.js";
 import { assertCompanyRefs } from "../middleware/companyAccess.middleware.js";
 import { stockJournalQueue } from "../queues/stockJournal.queue.js";
+import { parseLastVoucherId } from "../services/voucherUpsert.service.js";
 
 const router = express.Router();
 
@@ -154,6 +155,9 @@ router.post("/push/stock-journal", async (req, res) => {
         entry.stock_item_name ?? ""
       ).trim();
 
+      const toStockItemName =
+        String(entry.to_stock_item_name ?? "").trim() || stockItemName;
+
       const fromGodown = String(
         entry.from_godown ?? ""
       ).trim();
@@ -181,10 +185,13 @@ router.post("/push/stock-journal", async (req, res) => {
         });
       }
 
-      if (normalizeName(fromGodown) === normalizeName(toGodown)) {
+      if (
+        normalizeName(stockItemName) === normalizeName(toStockItemName) &&
+        normalizeName(fromGodown) === normalizeName(toGodown)
+      ) {
         return res.status(400).json({
           success: false,
-          message: `Entry ${i}: source and destination godowns must be different`,
+          message: `Entry ${i}: for the same item, source and destination godowns must be different`,
         });
       }
 
@@ -207,6 +214,7 @@ router.post("/push/stock-journal", async (req, res) => {
 
       cleanEntries.push({
         stock_item_name: stockItemName,
+        to_stock_item_name: toStockItemName,
         from_godown: fromGodown,
         to_godown: toGodown,
         from_quantity: fromQuantity,
@@ -270,6 +278,15 @@ router.post("/push/stock-journal", async (req, res) => {
         });
       }
 
+      if (!stockItemMap.has(normalizeName(entry.to_stock_item_name))) {
+        masterErrors.push({
+          entry_index: i,
+          field: "to_stock_item_name",
+          value: entry.to_stock_item_name,
+          message: `Stock item '${entry.to_stock_item_name}' was not found for this company.`,
+        });
+      }
+
       if (!godownSet.has(normalizeName(entry.from_godown))) {
         masterErrors.push({
           entry_index: i,
@@ -311,10 +328,20 @@ router.post("/push/stock-journal", async (req, res) => {
         });
       }
 
-      // Use the same master unit for both source and destination.
+      const toItem = stockItemMap.get(
+        normalizeName(entry.to_stock_item_name)
+      );
+
+      if (!toItem?.unit) {
+        return res.status(400).json({
+          success: false,
+          message: `Unit is missing for stock item '${entry.to_stock_item_name}'.`,
+        });
+      }
+
       entry.unit = masterItem.unit;
       entry.from_unit = masterItem.unit;
-      entry.to_unit = masterItem.unit;
+      entry.to_unit = toItem.unit;
     }
 
     // 8. Save header and entries in a database transaction
@@ -370,12 +397,13 @@ router.post("/push/stock-journal", async (req, res) => {
              to_unit,
              to_quantity,
              to_rate,
+             to_stock_item_name,
              created_at,
              updated_at
            )
            VALUES (
              $1, $2, $3, $4, $5, $6, $7,
-             $8, $9, $10, $11, $12, $13, NOW(), NOW()
+             $8, $9, $10, $11, $12, $13, $14, NOW(), NOW()
            )`,
           [
             stockJournalId,       // $1
@@ -391,6 +419,7 @@ router.post("/push/stock-journal", async (req, res) => {
             entry.to_unit,         // $11
             entry.to_quantity,     // $12
             entry.to_rate,         // $13
+            entry.to_stock_item_name, // $14
           ]
         );
       }
@@ -456,6 +485,49 @@ router.post("/push/stock-journal", async (req, res) => {
           ? error.message
           : undefined,
     });
+  }
+});
+
+// Lets the Stock Journal page wait until Tally has actually created the
+// voucher (status "success" with a voucher number/ID) before closing.
+router.get("/push/stock-journal/:id/status", async (req, res) => {
+  try {
+    const userId = await resolveUserId(req);
+    if (!userId) {
+      return res.status(404).json({ success: false, message: "No profile found for this account" });
+    }
+
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ success: false, message: "Valid stock journal id is required" });
+    }
+
+    const { rows } = await pool.query(
+      `SELECT id, status, voucher_number, error_message, tally_response
+       FROM ${DB_SCHEMA}.push_stock_journals
+       WHERE id = $1 AND created_by = $2`,
+      [id, userId]
+    );
+
+    if (!rows.length) {
+      return res.status(404).json({ success: false, message: "Stock journal not found" });
+    }
+
+    const row = rows[0];
+    const tallyVoucherId =
+      row.status === "success" ? parseLastVoucherId(row.tally_response) || null : null;
+
+    return res.json({
+      success: true,
+      stockJournalId: row.id,
+      status: row.status,
+      voucher_number: row.voucher_number || null,
+      tally_voucher_id: tallyVoucherId,
+      error_message: row.error_message || null,
+    });
+  } catch (error) {
+    console.error("Stock Journal status API error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch Stock Journal status" });
   }
 });
 

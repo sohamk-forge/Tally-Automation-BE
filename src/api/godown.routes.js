@@ -2,6 +2,8 @@ import express from "express";
 import pool from "../db/index.js";
 
 import { DB_SCHEMA } from "../config/db.js";
+import { resolveUserId } from "../utils/resolveUserId.js";
+import { assertCompanyRefs } from "../middleware/companyAccess.middleware.js";
 const router = express.Router();
 
 /* =================================
@@ -69,6 +71,67 @@ router.get("/godowns/find", async (req, res) => {
 
   } catch (err) {
     console.log("FIND GODOWN ERROR:", err.message);
+    return res.status(500).json({ status: "error", message: err.message });
+  }
+});
+
+/* =================================
+   GODOWN-WISE STOCK (filterable)
+   GET /api/godown-stock?company_id=1&godown=Godown 1&item=xyz&min_qty=1&max_qty=50
+   godown: exact name (optional); item: partial match on item name (optional);
+   min_qty / max_qty: closing quantity range (optional).
+================================= */
+router.get("/godown-stock", async (req, res) => {
+  try {
+    const userId = await resolveUserId(req);
+    if (!userId) return res.status(401).json({ status: "error", message: "Not signed in" });
+
+    const { company_id, godown, item, min_qty, max_qty } = req.query;
+    if (!company_id) {
+      return res.status(400).json({ status: "error", message: "company_id is required" });
+    }
+    const ok = await assertCompanyRefs(req, res, { ids: [company_id] });
+    if (!ok) return;
+
+    const where = ["b.company_id = $1"];
+    const params = [company_id];
+    const add = (sql, value) => { params.push(value); where.push(sql.replace("?", `$${params.length}`)); };
+
+    if (godown) add("LOWER(TRIM(b.godown_name)) = LOWER(TRIM(?))", godown);
+    if (item) add("b.item_name ILIKE ?", `%${String(item).replace(/[%_\\]/g, "\\$&")}%`);
+    const min = parseFloat(min_qty);
+    const max = parseFloat(max_qty);
+    if (Number.isFinite(min)) add("b.closing_qty >= ?", min);
+    if (Number.isFinite(max)) add("b.closing_qty <= ?", max);
+
+    // Rows mirror Tally's Godown Summary: stock groups plus ungrouped items.
+    // is_group marks the stock-group lines (bold in Tally).
+    const result = await pool.query(
+      `SELECT b.godown_name, b.item_name, b.unit, b.is_group, b.stock_group,
+              b.closing_qty::float AS closing_qty,
+              b.closing_rate::float AS closing_rate,
+              b.closing_value::float AS closing_value,
+              b.synced_at
+       FROM ${DB_SCHEMA}.stock_godown_balance b
+       WHERE ${where.join(" AND ")}
+       ORDER BY b.godown_name ASC, b.id ASC
+       LIMIT 50000`,
+      params
+    );
+
+    const lastSynced = result.rows.reduce(
+      (latest, r) => (!latest || r.synced_at > latest ? r.synced_at : latest), null
+    );
+
+    return res.status(200).json({
+      status: "success",
+      company_id,
+      total: result.rows.length,
+      last_synced: lastSynced,
+      rows: result.rows,
+    });
+  } catch (err) {
+    console.log("GET GODOWN STOCK ERROR:", err.message);
     return res.status(500).json({ status: "error", message: err.message });
   }
 });

@@ -1558,6 +1558,27 @@ export const getGodownsXML = (company) => {
 `;
 
 };
+
+// Tally's own "Godown Summary" report, exploded to every level: each godown
+// row (DSPACCNAME) is followed by its stock groups, each group by its items,
+// all with closing qty, rate and value (DSPSTKINFO) as the Tally screen shows.
+// The output is flat, so the caller tells groups from items by name.
+// (A "StockItem : Godown" collection came back empty from Tally.)
+export const getGodownStockXML = (company, fromDate, toDate) => `
+<ENVELOPE>
+<HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Data</TYPE><ID>Godown Summary</ID></HEADER>
+<BODY><DESC>
+<STATICVARIABLES>
+<SVCURRENTCOMPANY>${escapeXml(company)}</SVCURRENTCOMPANY>
+<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+${fromDate ? `<SVFROMDATE>${escapeXml(fromDate)}</SVFROMDATE>` : ""}
+${toDate ? `<SVTODATE>${escapeXml(toDate)}</SVTODATE>` : ""}
+<EXPLODEFLAG>Yes</EXPLODEFLAG>
+<EXPLODEALLLEVELS>Yes</EXPLODEALLLEVELS>
+</STATICVARIABLES>
+</DESC></BODY>
+</ENVELOPE>`;
+
 // Live read of the voucher numbers of ONE voucher type in a date range
 // (a financial year), so the next number is based on what Tally has right now
 // (incl. vouchers entered directly in Tally after the last sync).

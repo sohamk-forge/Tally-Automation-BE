@@ -54,6 +54,10 @@ function createInventoryEntry(entry, direction) {
     ? entry.to_godown
     : entry.from_godown;
 
+  const itemName = isIn
+    ? entry.to_stock_item_name || entry.stock_item_name
+    : entry.stock_item_name;
+
   const unit = isIn
     ? entry.to_unit ?? entry.unit
     : entry.from_unit ?? entry.unit;
@@ -71,7 +75,7 @@ function createInventoryEntry(entry, direction) {
   );
 
   if (
-    !entry.stock_item_name ||
+    !itemName ||
     !godown ||
     !unit ||
     !Number.isFinite(quantity) ||
@@ -93,7 +97,7 @@ function createInventoryEntry(entry, direction) {
   console.log(
     `[STOCK JOURNAL] ${direction}:`,
     {
-      stock_item_name: entry.stock_item_name,
+      stock_item_name: itemName,
       godown,
       quantity,
       unit,
@@ -104,7 +108,7 @@ function createInventoryEntry(entry, direction) {
 
   return `
     <INVENTORYENTRIES${direction}.LIST>
-      <STOCKITEMNAME>${escapeXml(entry.stock_item_name)}</STOCKITEMNAME>
+      <STOCKITEMNAME>${escapeXml(itemName)}</STOCKITEMNAME>
       <ISDEEMEDPOSITIVE>${deemedPositive}</ISDEEMEDPOSITIVE>
       <RATE>${rate.toFixed(2)}/${escapeXml(unit)}</RATE>
       <AMOUNT>${signedAmount}</AMOUNT>
