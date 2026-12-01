@@ -226,6 +226,8 @@ import vehicleModelRoutes from "./api/vehicleModel.routes.js";
 
 import vehiclePriceRoutes from "./api/vehiclePrice.routes.js";
 
+import itTeamRoutes from "./api/itTeam.routes.js";
+
 import invitesRoutes
  from "./api/invites.routes.js";
 
@@ -263,6 +265,7 @@ import ledgerPdfRoutes from "./api/ledgerpdf.routes.js";
 import pdfServiceProxy from "./api/pdfServiceProxy.routes.js";
 
 import banksRoutes from "./api/banks.routes.js";
+import platformRoutes from "./api/platform.routes.js";
 /* =================================
    MIDDLEWARE
 ================================= */
@@ -310,7 +313,7 @@ app.use(
       }
       return callback(new Error(`CORS blocked for origin: ${origin}`));
     },
-    allowedHeaders: ["content-type", ...supertokens.getAllCORSHeaders()],
+    allowedHeaders: ["content-type", "x-platform-token", ...supertokens.getAllCORSHeaders()],
     // Required for header-based session tokens: without this, the browser
     // hides SuperTokens' response headers (st-access-token, etc.) from the
     // frontend SDK even though they're present at the HTTP level.
@@ -353,6 +356,13 @@ app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
+
+/* =================================
+   PLATFORM ADMIN (our invite page)
+   Must stay above loggerMiddleware: it must not store the admin password.
+================================= */
+
+app.use("/api/platform", platformRoutes());
 
 /* =================================
    BANK NAMES (Banking upload dropdown)
@@ -736,6 +746,13 @@ app.use(
   ...requireSessionAndCompany(),
   invitesRoutes
 );
+
+/* =================================
+   IT TEAM CONSOLE
+   Each route uses verifySession() and checks IT membership itself.
+================================= */
+
+app.use("/api/it", itTeamRoutes());
 
 /* =================================
    EMAIL VERIFICATION (signup OTP)

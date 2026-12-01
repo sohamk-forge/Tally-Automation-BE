@@ -18,6 +18,7 @@ export const resolveTallyOwner = async (companyId, actingUserId) => {
     `
     SELECT
       cm.role AS acting_role,
+      cm.is_it_team AS acting_is_it_team,
       adm.user_id AS admin_user_id,
       au.email AS admin_email,
       c.name AS company_name
@@ -36,7 +37,8 @@ export const resolveTallyOwner = async (companyId, actingUserId) => {
   const row = result.rows[0];
   const delegated =
     !!row &&
-    (row.acting_role === "accountant" || row.acting_role === "staff") &&
+    (row.acting_role === "accountant" || row.acting_role === "staff" ||
+      (row.acting_role === "member" && !row.acting_is_it_team)) &&
     !!row.admin_user_id;
 
   return {

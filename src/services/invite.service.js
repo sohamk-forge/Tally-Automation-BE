@@ -2,6 +2,7 @@ import crypto from "crypto";
 import pool from "../db/index.js";
 import { DB_SCHEMA } from "../config/db.js";
 import { checkSeatAvailable } from "../utils/companyMembers.js";
+import { acceptItInvite } from "./itTeam.service.js";
 
 /**
  * Company access is gated by connector_pairing_tokens (user_id + company_id +
@@ -22,6 +23,27 @@ export const createInvite = async (invitedByUserId, email, role = "staff") => {
 
   if (inviterEmail && inviterEmail.trim().toLowerCase() === email.trim().toLowerCase()) {
     throw new InviteValidationError("You can't invite your own email address");
+  }
+
+  // People who only exist as 'member' (IT Team, or invited by it) don't invite from here.
+  const inviterRoles = await pool.query(
+    `SELECT bool_and(role = 'member') AS only_member FROM ${DB_SCHEMA}.company_members WHERE user_id = $1`,
+    [invitedByUserId]
+  );
+  if (inviterRoles.rows[0]?.only_member) {
+    throw new InviteValidationError("Only your IT Team can invite people");
+  }
+
+  // A sign-in link for this email would also accept their pending IT Team invite.
+  const itInviteResult = await pool.query(
+    `
+    SELECT 1 FROM ${DB_SCHEMA}.invites
+    WHERE lower(email) = lower(trim($1)) AND status = 'invited' AND company_id IS NOT NULL AND role = 'member'
+    `,
+    [email]
+  );
+  if (itInviteResult.rows.length > 0) {
+    throw new InviteValidationError("This email already has a pending invite");
   }
 
   // An email that's already an approved member of any company (most likely
@@ -61,6 +83,9 @@ export const createInvite = async (invitedByUserId, email, role = "staff") => {
  * inviter explicitly approves it.
  */
 export const markInviteAccepted = async (supertokensUserId, email) => {
+  // IT Team invites need no approval: accepting the link gives the access.
+  await acceptItInvite(supertokensUserId, email);
+
   // Looked up by email, not supertokens_user_id: an invitee who already had
   // an account under a different SuperTokens recipe (e.g. EmailPassword)
   // keeps their original local profile row, which won't carry this new
@@ -81,6 +106,7 @@ export const markInviteAccepted = async (supertokensUserId, email) => {
         updated_at = now()
     WHERE email = $3
       AND status = 'invited'
+      AND NOT (company_id IS NOT NULL AND role = 'member')
     `,
     [supertokensUserId, inviteeUserId, email]
   );
@@ -181,10 +207,14 @@ export const approveInvite = async (inviteId, approverUserId) => {
     const pairingResult = await client.query(
       `
       SELECT company_id
-      FROM ${DB_SCHEMA}.connector_pairing_tokens
+      FROM ${DB_SCHEMA}.connector_pairing_tokens t
       WHERE user_id = $1
         AND is_used = TRUE
         AND company_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM ${DB_SCHEMA}.company_members cm
+          WHERE cm.user_id = t.user_id AND cm.company_id = t.company_id AND cm.role = 'member'
+        )
       `,
       [invite.invited_by_user_id]
     );

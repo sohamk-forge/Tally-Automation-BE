@@ -24,6 +24,7 @@ const EMPTY_VALUES = new Set(["", "undefined", "null"]);
 const SKIP_PREFIXES = [
   "/api/account",
   "/api/invites",
+  "/api/it",
   "/api/users",
   "/api/email-verification",
   "/api/companies",
