@@ -239,6 +239,7 @@ export async function waitForConnectorSyncJob(connectorJobId, userId) {
             SELECT 1
             FROM app_test.company_members cm
             WHERE cm.user_id = $2
+              AND NOT cm.is_it_team
               AND cm.company_id = NULLIF(cj.payload->>'company_id', '')::int
           )
         )

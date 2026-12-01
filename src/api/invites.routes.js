@@ -40,7 +40,7 @@ router.post("/", verifySession(), async (req, res) => {
     return res.status(201).json({
       status: "success",
       message: "Invite created",
-      data: { ...invite, inviteLink },
+      data: invite,
     });
   } catch (err) {
     if (err instanceof InviteValidationError) {

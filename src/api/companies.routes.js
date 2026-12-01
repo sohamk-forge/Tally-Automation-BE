@@ -4,6 +4,7 @@ import { resolveUserId } from "../utils/resolveUserId.js";
 import { getCompanyMemberRole, checkSeatAvailable } from "../utils/companyMembers.js";
 import { PAGE_KEYS, EDITABLE_PAGE_KEYS, ADMIN_ONLY_PAGE_KEYS, EDITABLE_ROLES, getRolePermissionMatrix, getEnabledPagesForRole } from "../utils/pagePermissions.js";
 import { getEnabledFeatureKeys } from "../utils/featureFlags.js";
+import { getMemberPages } from "../services/itTeam.service.js";
 import { withFinancialYears } from "../services/companyFinancialYears.service.js";
 
 import { DB_SCHEMA } from "../config/db.js";
@@ -373,9 +374,12 @@ router.get("/:id/my-role", async (req, res) => {
 
     // Admin always sees every page — the permission matrix only ever
     // applies to accountant/staff, so it's not even consulted here.
+    // 'member' pages come from their roles (none for the IT Team).
     const enabledPages = role === "admin"
       ? [...PAGE_KEYS]
-      : await getEnabledPagesForRole(req.params.id, role);
+      : role === "member"
+        ? await getMemberPages(userId, req.params.id)
+        : await getEnabledPagesForRole(req.params.id, role);
 
     // Paid add-ons (e.g. bulk_purchase_reconciliation) — same for every
     // role, unlike enabledPages. Piggybacked on this endpoint rather than
@@ -541,6 +545,10 @@ router.patch("/:id/members/:memberId", async (req, res) => {
       return res.status(400).json({ status: "error", message: "An admin cannot change their own role" });
     }
 
+    if ((await getCompanyMemberRole(memberId, companyId)) === "member") {
+      return res.status(403).json({ status: "error", message: "This person is managed by the IT Team" });
+    }
+
     const seatCheck = await checkSeatAvailable(companyId, role, memberId);
     if (!seatCheck.available) {
       return res.status(409).json({
@@ -601,6 +609,9 @@ router.delete("/:id/members/:memberId", async (req, res) => {
     }
     if (String(memberId) === String(userId)) {
       return res.status(400).json({ status: "error", message: "An admin cannot remove their own access" });
+    }
+    if ((await getCompanyMemberRole(memberId, companyId)) === "member") {
+      return res.status(403).json({ status: "error", message: "This person is managed by the IT Team" });
     }
 
     await pool.query(
