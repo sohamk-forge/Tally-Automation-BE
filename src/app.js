@@ -224,6 +224,7 @@ import customerOnboardingRoutes
 
 import vehicleModelRoutes from "./api/vehicleModel.routes.js";
 
+import vehiclePriceRoutes from "./api/vehiclePrice.routes.js";
 
 import invitesRoutes
  from "./api/invites.routes.js";
@@ -704,6 +705,12 @@ app.use(
     "/api/vehicle-models",
     ...requireSessionAndCompany(),
     vehicleModelRoutes
+);
+
+app.use(
+    "/api/vehicle-prices",
+    ...requireSessionAndCompany(),
+    vehiclePriceRoutes
 );
 
 app.use("/api/v1/proforma", ...requireSessionAndCompany(), proformaRoutes);
