@@ -323,4 +323,88 @@ if (!(await assertCompanyAccess(req, res, company_id))) {
     }
 });
 
+
+
+// GET /api/vehicle-prices?company_id=3
+// GET /api/vehicle-prices?company_id=3&model_id=1
+
+router.get("/", async (req, res) => {
+    try {
+        const company_id = Number(req.query.company_id);
+        const { model_id } = req.query;
+
+        // Validate company ID
+        if (
+            !Number.isSafeInteger(company_id) ||
+            company_id <= 0
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid company_id is required"
+            });
+        }
+
+        // Check company access
+        if (!(await assertCompanyAccess(
+            req, res, company_id
+        ))) {
+            return;
+        }
+
+        // Base query
+        let query = `
+            SELECT
+                vp.*,
+                vm.name AS model_name
+            FROM app_test.vehicle_prices vp
+            JOIN app_test.vehicle_models vm
+                ON vp.model_id = vm.id
+                AND vp.company_id = vm.company_id
+            WHERE vp.company_id = $1
+        `;
+
+        const values = [company_id];
+
+        // Optional model filter
+        if (model_id !== undefined) {
+            const modelId = Number(model_id);
+
+            if (
+                !Number.isSafeInteger(modelId) ||
+                modelId <= 0
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid model_id"
+                });
+            }
+
+            values.push(modelId);
+            query += ` AND vp.model_id = $2`;
+        }
+
+        query += `
+            ORDER BY vp.effective_from DESC, vp.id DESC
+        `;
+
+        const result = await pool.query(query, values);
+
+        return res.status(200).json({
+            success: true,
+            message: "Vehicle prices fetched successfully",
+            count: result.rows.length,
+            data: result.rows
+        });
+
+    } catch (error) {
+        console.error("GET Vehicle Prices API error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch vehicle prices"
+        });
+    }
+});
+
+
 export default router;

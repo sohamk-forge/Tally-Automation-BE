@@ -1,5 +1,8 @@
 import express from "express";
 import pool from "../db/index.js";
+import {
+    assertCompanyAccess
+} from "../middleware/companyAccess.middleware.js";
 
 const router = express.Router();
 
@@ -118,5 +121,54 @@ router.post("/", async (req, res) => {
         });
     }
 });
+
+
+// GET /api/vehicle-models?company_id=3
+router.get("/", async (req, res) => {
+    try {
+        const company_id = Number(req.query.company_id);
+
+        if (
+            !Number.isSafeInteger(company_id) ||
+            company_id <= 0
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid company_id is required"
+            });
+        }
+
+        // Check company access
+        if (!(await assertCompanyAccess(
+            req, res, company_id
+        ))) {
+            return;
+        }
+
+        const result = await pool.query(
+            `SELECT *
+             FROM app_test.vehicle_models
+             WHERE company_id = $1
+             ORDER BY id DESC`,
+            [company_id]
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "Vehicle models fetched successfully",
+            count: result.rows.length,
+            data: result.rows
+        });
+
+    } catch (error) {
+        console.error("GET Vehicle Models API error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch vehicle models"
+        });
+    }
+});
+
 
 export default router;
