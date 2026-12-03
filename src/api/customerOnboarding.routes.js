@@ -266,4 +266,87 @@ if (
   }
 });
 
+
+
+// GET /api/customers/onboarding?company_id=3
+// GET /api/customers/onboarding?company_id=3&branch_id=1
+
+router.get("/onboarding", async (req, res) => {
+    try {
+        const company_id = Number(req.query.company_id);
+        const { branch_id } = req.query;
+
+        // 1. Validate company_id
+        if (
+            !Number.isSafeInteger(company_id) ||
+            company_id <= 0
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid company_id is required"
+            });
+        }
+
+        // 2. Check company access
+        if (!(await assertCompanyAccess(
+            req, res, company_id
+        ))) {
+            return;
+        }
+
+        // 3. Base query
+        let query = `
+            SELECT *
+            FROM app_test.customers
+            WHERE company_id = $1
+        `;
+
+        const values = [company_id];
+
+        // 4. Optional branch filter
+        if (branch_id !== undefined) {
+            const branchId = Number(branch_id);
+
+            if (
+                !Number.isSafeInteger(branchId) ||
+                branchId <= 0
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid branch_id"
+                });
+            }
+
+            values.push(branchId);
+            query += ` AND branch_id = $2`;
+        }
+
+        // 5. Sort latest customers first
+        query += ` ORDER BY id DESC`;
+
+        // 6. Execute query
+        const result = await pool.query(query, values);
+
+        // 7. Return response
+        return res.status(200).json({
+            success: true,
+            message: "Customers fetched successfully",
+            count: result.rows.length,
+            data: result.rows
+        });
+
+    } catch (error) {
+        console.error(
+            "GET Customer Onboarding API error:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch customers"
+        });
+    }
+});
+
+
 export default router;
