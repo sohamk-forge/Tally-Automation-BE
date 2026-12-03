@@ -7,16 +7,15 @@
 export const SYNC_STEP_LABELS = [
   "COMPANY DETAILS",
   "VOUCHER TYPES",
-  "ALL LEDGERS",
+  // Also saves parent groups and the purchase/sales ledger list (formerly separate steps).
+  "LEDGERS, GROUPS & PURCHASE/SALES LEDGERS",
   "BANK ACCOUNTS",
   "STOCK GROUP GST DETAILS",
   "STOCK GROUP SUMMARY",
   "UNITS",
   "GODOWNS",
   "GODOWN STOCK",
-  "PURCHASE/SALES LEDGERS",
   "PAYABLE/DEBTORS",
-  "PARENT GROUPS",
   "PROFIT & LOSS",
   "PROFIT & LOSS SUMMARY",
   "VOUCHERS",

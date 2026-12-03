@@ -37,6 +37,10 @@ import { computeProfitLoss } from "../services/profitLossCalc.js";
 import { adoptPushedLedgerRow } from "../services/masterUpsert.service.js";
 import { bulkSyncLedgers } from "../services/bulkLedgerSync.service.js";
 import { syncPartyBills, isBillwiseOn } from "../services/partyBills.service.js";
+import { deleteRowsMissingFromTally } from "../services/staleRowCleanup.js";
+import { getDashboardGroupBalancesXML, parseDashboardGroups, pickGroupBalances } from "../services/groupBalances.service.js";
+import { syncPurchaseSalesFromLedgers } from "../services/purchaseSalesLedgers.service.js";
+import { rememberGroupResponse, takeGroupResponse } from "../services/groupResponseCache.js";
 import { parseVouchersIsolated, recoverCorruptVouchers } from "../services/voucherParse.service.js";
 import { isTransientDbError, sleepMs, withDbRetry } from "../utils/transientDbError.js";
     import {
@@ -877,6 +881,9 @@ router.get("/group-summary-bank", async (req, res) => {
     const list = Array.isArray(collection) ? collection : [collection];
 
     let inserted = 0, updated = 0, ignored = 0;
+    // Every ledger Tally returned, so rows it no longer returns can be removed after the upsert.
+    const seenGuids = [];
+    const seenMasterIds = [];
 
     for (const ledger of list) {
       const ledgerName = clean(
@@ -891,6 +898,8 @@ router.get("/group-summary-bank", async (req, res) => {
       const originalGuid = ledger?.GUID || ledger?.$?.GUID || null;
       const guid = originalGuid || generateFallbackGuid(company, ledgerName, "bank");
       const masterId = ledger?.MASTERID || ledger?.$?.MASTERID || null;
+      seenGuids.push(guid);
+      if (masterId) seenMasterIds.push(masterId);
       const alterId = ledger?.ALTERID || ledger?.$?.ALTERID || null;
       const parentGroup = clean(ledger?.PARENT || ledger?.$?.PARENT || "")?.replace(/&#4;/g, "").trim() || "Bank Accounts";
 
@@ -943,6 +952,14 @@ router.get("/group-summary-bank", async (req, res) => {
       else ignored++;
     }
 
+    // Same transaction: if anything above failed we roll back and nothing is deleted.
+    const cleanup = await deleteRowsMissingFromTally(
+      client, "app_test.bank_accounts", companyId, seenGuids, seenMasterIds
+    );
+    if (cleanup.deleted > 0) {
+      console.log(`🧹 BANK ACCOUNTS: removed ${cleanup.deleted} ledger(s) Tally no longer returns:`, cleanup.removed);
+    }
+
     await client.query("COMMIT");
 
     return res.status(200).json({
@@ -950,7 +967,7 @@ router.get("/group-summary-bank", async (req, res) => {
       source: "tally",
       message: "Bank accounts synced successfully",
       company,
-      summary: { inserted, updated, ignored, total: list.length }
+      summary: { inserted, updated, ignored, removed: cleanup.deleted, total: list.length }
     });
   } catch (err) {
     if (client) await client.query("ROLLBACK").catch(() => {});
@@ -1763,6 +1780,44 @@ router.get("/sales-invoice-details-sync", async (req, res) => {
 /* ===================================================
   PARENT GROUPS SYNC
 =================================================== */
+// Saves Tally's group list (a getParentGroupsXML response) into parent_groups.
+// Used by the ALL LEDGERS step (which already has the response) and by /parent-groups.
+async function saveParentGroups(client, companyId, company, responseXML) {
+  const parsed = await parseXML(responseXML);
+  const collection = parsed?.ENVELOPE?.BODY?.DATA?.COLLECTION?.GROUP || [];
+  const list = Array.isArray(collection) ? collection : collection ? [collection] : [];
+
+  let inserted = 0, updated = 0, ignored = 0;
+
+  for (const group of list) {
+    const groupName = clean(
+      group?.NAME ||
+      (Array.isArray(group?.["LANGUAGENAME.LIST"]?.["NAME.LIST"]?.NAME)
+        ? group?.["LANGUAGENAME.LIST"]?.["NAME.LIST"]?.NAME?.[0]
+        : group?.["LANGUAGENAME.LIST"]?.["NAME.LIST"]?.NAME)
+    );
+    if (!groupName) continue;
+
+    const originalGuid = group?.GUID || group?.$?.GUID || null;
+    const guid = originalGuid || generateFallbackGuid(company, groupName, "parentgroup");
+    const masterId = group?.MASTERID || group?.$?.MASTERID || null;
+    const alterId = group?.ALTERID || group?.$?.ALTERID || null;
+
+    const result = await upsertRecord(
+      "app_test.parent_groups", guid, masterId, alterId,
+      [companyId, company, groupName],
+      ["company_id", "company_name", "group_name"],
+      client
+    );
+
+    if (result.action === "inserted") inserted++;
+    else if (result.action === "updated") updated++;
+    else ignored++;
+  }
+
+  return { inserted, updated, ignored, total: list.length };
+}
+
 router.get("/parent-groups", async (req, res) => {
   const company = req.query.company;
   if (!company) return res.status(400).json({ status: "error", message: "company required" });
@@ -1783,53 +1838,24 @@ router.get("/parent-groups", async (req, res) => {
       return res.status(403).json({ status: "error", message: "This company is not paired with your account." });
     }
 
-    const xml = getParentGroupsXML(company);
-    const responseXML = await sendToTallyViaConnector(companyId, xml, "sync", userId);
-    const parsed = await parseXML(responseXML);
-
+    // Reuse the identical group list ALL LEDGERS fetched earlier in this sync, if it's
+    // fresh; otherwise ask Tally. SYNC_GROUPS_REFETCH=true always asks Tally.
+    const cachedXML = process.env.SYNC_GROUPS_REFETCH === "true" ? null : takeGroupResponse(companyId);
+    const responseXML = cachedXML ?? await sendToTallyViaConnector(companyId, getParentGroupsXML(company), "sync", userId);
     // Taken only now that Tally has answered: nothing is held open during the connector wait.
     client = await pool.connect();
     await client.query("BEGIN");
 
-    const collection = parsed?.ENVELOPE?.BODY?.DATA?.COLLECTION?.GROUP || [];
-    const list = Array.isArray(collection) ? collection : collection ? [collection] : [];
-
-    let inserted = 0, updated = 0, ignored = 0;
-
-    for (const group of list) {
-      const groupName = clean(
-        group?.NAME ||
-        (Array.isArray(group?.["LANGUAGENAME.LIST"]?.["NAME.LIST"]?.NAME)
-          ? group?.["LANGUAGENAME.LIST"]?.["NAME.LIST"]?.NAME?.[0]
-          : group?.["LANGUAGENAME.LIST"]?.["NAME.LIST"]?.NAME)
-      );
-      if (!groupName) continue;
-
-      const originalGuid = group?.GUID || group?.$?.GUID || null;
-      const guid = originalGuid || generateFallbackGuid(company, groupName, "parentgroup");
-      const masterId = group?.MASTERID || group?.$?.MASTERID || null;
-      const alterId = group?.ALTERID || group?.$?.ALTERID || null;
-
-      const result = await upsertRecord(
-        "app_test.parent_groups", guid, masterId, alterId,
-        [companyId, company, groupName],
-        ["company_id", "company_name", "group_name"],
-        client
-      );
-
-      if (result.action === "inserted") inserted++;
-      else if (result.action === "updated") updated++;
-      else ignored++;
-    }
+    const { inserted, updated, ignored, total } = await saveParentGroups(client, companyId, company, responseXML);
 
     await client.query("COMMIT");
 
     return res.status(200).json({
       status: "success",
-      source: "tally",
+      source: cachedXML ? "tally (reused from all-ledgers)" : "tally",
       message: "Parent groups synced successfully",
       company,
-      summary: { inserted, updated, ignored, total: list.length }
+      summary: { inserted, updated, ignored, total }
     });
   } catch (err) {
     if (client) await client.query("ROLLBACK").catch(() => {});
@@ -1869,7 +1895,21 @@ router.get("/payable-debtors", async (req, res) => {
       return res.status(403).json({ status: "error", message: "This company is not paired with your account." });
     }
 
-    // ── Existing path: used by Debtors / Creditors / Stock-in-Hand ──
+    // One Tally request for all five groups (was 5-6 requests in a row). Matching rules
+    // and stored labels are unchanged — see groupBalances.service.js.
+    // SYNC_GROUPS_LEGACY=true goes back to the old per-group requests below.
+    const useLegacyGroups = process.env.SYNC_GROUPS_LEGACY === "true";
+    let combined = null;
+    if (!useLegacyGroups) {
+      const responseXML = await sendToTallyViaConnector(companyId, getDashboardGroupBalancesXML(company), "sync", userId);
+      combined = pickGroupBalances(parseDashboardGroups(responseXML));
+      for (const g of Object.values(combined)) {
+        // Same fallback GUID the old per-group code used, so a group without a GUID keeps its row.
+        if (g.hasData && !g.guid) g.guid = generateFallbackGuid(company, g.group_name, 'groupbalance');
+      }
+    }
+
+    // ── Legacy path: used by Debtors / Creditors / Stock-in-Hand ──
     // These exports come back with a TALLYMESSAGE wrapper.
     const getGroupData = async (groupName) => {
       const xml = getGroupBalanceXML(company, groupName);
@@ -1934,20 +1974,25 @@ router.get("/payable-debtors", async (req, res) => {
       };
     };
 
-    const debtors   = await getGroupData("Sundry Debtors");
-    const creditors = await getGroupData("Sundry Creditors");
+    let debtors, creditors, stock, sales, purchase;
+    if (combined) {
+      ({ debtors, creditors, stock, sales, purchase } = combined);
+    } else {
+      debtors   = await getGroupData("Sundry Debtors");
+      creditors = await getGroupData("Sundry Creditors");
 
-    // ── Stock-in-Hand — Tally sometimes stores this group under a ──
-    // different spelling ("Stock-in-Hand" vs "Stock in Hand"). Retry
-    // the alt spelling if the first comes back empty.
-    let stock = await getGroupData("Stock-in-Hand");
-    if (!stock.group_name || (!stock.opening_balance && !stock.closing_balance && !stock.guid)) {
-      stock = await getGroupData("Stock in Hand");
+      // ── Stock-in-Hand — Tally sometimes stores this group under a ──
+      // different spelling ("Stock-in-Hand" vs "Stock in Hand"). Retry
+      // the alt spelling if the first comes back empty.
+      stock = await getGroupData("Stock-in-Hand");
+      if (!stock.group_name || (!stock.opening_balance && !stock.closing_balance && !stock.guid)) {
+        stock = await getGroupData("Stock in Hand");
+      }
+
+      // ── Sales & Purchase ─────────────────────────────────────────
+      sales    = await getCollectionGroupData(getSalesGroupXML(company), "Sales Accounts");
+      purchase = await getCollectionGroupData(getPurchaseGroupXML(company), "Purchase Accounts");
     }
-
-    // ── Sales & Purchase ─────────────────────────────────────────
-    const sales    = await getCollectionGroupData(getSalesGroupXML(company), "Sales Accounts");
-    const purchase = await getCollectionGroupData(getPurchaseGroupXML(company), "Purchase Accounts");
 
     // Taken only now that Tally has answered: nothing is held open during the connector wait.
     client = await pool.connect();
@@ -2966,6 +3011,8 @@ const cleanGroupName = (value) => {
 // Map of lower-cased group name -> { name, parent } for the whole company.
 async function fetchGroupHierarchy(companyId, company, userId) {
   const responseXML = await sendToTallyViaConnector(companyId, getParentGroupsXML(company), "sync", userId);
+  // Kept so ALL LEDGERS can save the group list (parent_groups) without asking Tally again.
+  rememberGroupResponse(companyId, responseXML);
   const parsed = await parseXML(responseXML);
   const collection = parsed?.ENVELOPE?.BODY?.DATA?.COLLECTION?.GROUP || [];
   const list = Array.isArray(collection) ? collection : collection ? [collection] : [];
@@ -3226,6 +3273,47 @@ router.get("/all-ledgers-sync", async (req, res) => {
       warnings.push(`Outstanding bills were not synced: ${billsErr.message}`);
     }
 
+    // Former PARENT GROUPS and PURCHASE/SALES LEDGERS steps, now part of this one. Like the
+    // bills, each is an extra: a failure is a warning and does not fail the ledger sync.
+    const inOwnTransaction = async (work) => {
+      const c = await pool.connect();
+      try {
+        await c.query("BEGIN");
+        const out = await work(c);
+        await c.query("COMMIT");
+        return out;
+      } catch (e) {
+        await c.query("ROLLBACK").catch(() => {});
+        throw e;
+      } finally {
+        c.release();
+      }
+    };
+
+    let parentGroups = null;
+    try {
+      // The group list fetched above for primary groups; asks Tally only if that fetch failed.
+      const groupsXML = takeGroupResponse(companyId)
+        ?? await sendToTallyViaConnector(companyId, getParentGroupsXML(company), "sync", userId);
+      parentGroups = await inOwnTransaction((c) => saveParentGroups(c, companyId, company, groupsXML));
+    } catch (pgErr) {
+      if (String(pgErr.message).includes(CONNECTOR_NOT_PICKING_UP_CODE)) throw pgErr;
+      console.log("⚠️ ALL LEDGERS SYNC: parent groups sync failed:", pgErr.message);
+      warnings.push(`Parent groups were not synced: ${pgErr.message}`);
+    }
+
+    let purchaseSales = null;
+    try {
+      // Read from the ledgers committed just above: no Tally request.
+      purchaseSales = await inOwnTransaction((c) => syncPurchaseSalesFromLedgers(c, companyId));
+      if (purchaseSales?.removed > 0) {
+        console.log(`🧹 PURCHASE/SALES LEDGERS: removed ${purchaseSales.removed} ledger(s) no longer in Tally:`, purchaseSales.removedNames);
+      }
+    } catch (psErr) {
+      console.log("⚠️ ALL LEDGERS SYNC: purchase/sales ledgers sync failed:", psErr.message);
+      warnings.push(`Purchase/Sales ledgers were not synced: ${psErr.message}`);
+    }
+
     return res.status(200).json({
       status: "success",
       source: "tally",
@@ -3235,7 +3323,11 @@ router.get("/all-ledgers-sync", async (req, res) => {
         total_found: list.length, inserted, updated, ignored, soft_deleted: softDeleted, restored,
         primary_group_updated: primaryGroupUpdated, group_hierarchy_loaded: !!groupHierarchy,
         billwise_ledgers: billwiseLedgers,
-        bills_synced: bills ? bills.count : null
+        bills_synced: bills ? bills.count : null,
+        parent_groups: parentGroups,
+        purchase_sales_ledgers: purchaseSales
+          ? { inserted: purchaseSales.inserted, updated: purchaseSales.updated, removed: purchaseSales.removed, total: purchaseSales.total }
+          : null
       },
       ...(warnings.length ? { warnings } : {}),
       samples: { inserted: insertedLedgers.slice(0, 5), updated: updatedLedgers.slice(0, 5) },
@@ -3277,6 +3369,32 @@ router.get("/purchase-sales-ledgers-sync", async (req, res) => {
     const owns = await userOwnsCompany(userId, companyId, pool);
     if (!owns) {
       return res.status(403).json({ status: "error", message: "This company is not paired with your account." });
+    }
+
+    // No Tally request: the ALL LEDGERS step earlier in this sync already stored every
+    // ledger with its parent group. Falls back to asking Tally only if that table has
+    // nothing for this company. SYNC_PS_LEDGERS_LEGACY=true always asks Tally.
+    if (process.env.SYNC_PS_LEDGERS_LEGACY !== "true") {
+      client = await pool.connect();
+      await client.query("BEGIN");
+      const fromDb = await syncPurchaseSalesFromLedgers(client, companyId);
+      if (fromDb) {
+        await client.query("COMMIT");
+        if (fromDb.removed > 0) {
+          console.log(`🧹 PURCHASE/SALES LEDGERS: removed ${fromDb.removed} ledger(s) no longer in Tally:`, fromDb.removedNames);
+        }
+        const { removedNames, ...summary } = fromDb;
+        return res.status(200).json({
+          status: "success",
+          source: "all_ledger_details",
+          message: "Purchase/Sales ledgers synced successfully",
+          company,
+          summary,
+        });
+      }
+      await client.query("ROLLBACK");
+      client.release();
+      client = null;
     }
 
     const xml = getPurchaseSalesLedgersXML(company);

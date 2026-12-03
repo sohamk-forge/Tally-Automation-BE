@@ -346,7 +346,9 @@ const worker = new Worker(
       // type is numbered (voucher types). Everything pushed later depends on both.
       { label: "COMPANY DETAILS", path: "/api/sync/company-details", calls: 2 },
       { label: "VOUCHER TYPES", path: "/api/sync/voucher-types-sync" },
-      { label: "ALL LEDGERS", path: "/api/sync/all-ledgers-sync", calls: 3 }, // ledgers, groups, outstanding bills
+      // Also saves parent groups and the purchase/sales ledger list (formerly their own steps):
+      // ledgers, groups, outstanding bills, plus one spare in case the group list must be re-asked.
+      { label: "LEDGERS, GROUPS & PURCHASE/SALES LEDGERS", path: "/api/sync/all-ledgers-sync", calls: 4 },
       { label: "BANK ACCOUNTS", path: "/api/sync/group-summary-bank" },
       { label: "STOCK GROUP GST DETAILS", path: "/api/sync/stock-group-gst-sync" },
       { label: "STOCK GROUP SUMMARY", path: "/api/sync/stock-group-summary-sync" },
@@ -354,9 +356,7 @@ const worker = new Worker(
       { label: "GODOWNS", path: "/api/sync/godown-sync" },
       // One connector request per godown, so allow for several.
       { label: "GODOWN STOCK", path: "/api/sync/godown-stock-sync", calls: 10 },
-      { label: "PURCHASE/SALES LEDGERS", path: "/api/sync/purchase-sales-ledgers-sync" },
       { label: "PAYABLE/DEBTORS", path: "/api/sync/payable-debtors", calls: 6 },
-      { label: "PARENT GROUPS", path: "/api/sync/parent-groups" },
       { label: "PROFIT & LOSS", path: "/api/sync/profit-loss-sync", dated: true },
       { label: "PROFIT & LOSS SUMMARY", path: "/api/sync/profit-loss-summary-sync" },
       // monthly: Tally is asked for one calendar month at a time (one request at a time, with a pause), because a

@@ -895,10 +895,19 @@ const TEMPLATE_BUILDERS = {
 let browserPromise = null;
 function getBrowser() {
   if (!browserPromise) {
-    browserPromise = puppeteer.launch({
+    const launched = puppeteer.launch({
       headless: "new",
       args: ["--no-sandbox", "--disable-setuid-sandbox"],
     });
+    browserPromise = launched;
+    // Don't cache a failed or dead browser: reset so the next request relaunches.
+    launched
+      .then((b) => b.on("disconnected", () => {
+        if (browserPromise === launched) browserPromise = null;
+      }))
+      .catch(() => {
+        if (browserPromise === launched) browserPromise = null;
+      });
   }
   return browserPromise;
 }
