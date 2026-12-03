@@ -3,6 +3,7 @@ import cors from "cors";
 import supertokens from "supertokens-node";
 import { middleware as supertokensMiddleware, errorHandler as supertokensErrorHandler } from "supertokens-node/framework/express/index.js";
 import { initSupertokens } from "./config/supertokens.js";
+import { allowedOrigins } from "./config/origins.js";
 import {
   getSupertokensStatus,
   isSupertokensConnectivityError,
@@ -271,14 +272,7 @@ const app = express();
    GLOBAL MIDDLEWARE
 ================================= */
 
-const allowedOrigins = [
-  "http://localhost:5173",
-  "http://100.117.199.124:5173",
-  "http://192.168.0.10:5173",
-  "http://100.91.212.45:5173",  // add every Tailscale IP you test from
-  "http://103.215.115.12:5173",
-  "http://100.117.140.105:5173",
-];
+// Allowed frontend origins live in config/origins.js (shared with SuperTokens).
 
 // Logs every incoming request before anything else touches it — including
 // /auth/* routes, which supertokensMiddleware() handles internally and
