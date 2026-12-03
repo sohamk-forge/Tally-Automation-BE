@@ -1,0 +1,700 @@
+import express from "express";
+import pool from "../db/index.js";
+import { resolveUserId } from "../utils/resolveUserId.js";
+import {
+    assertCompanyAccess
+} from "../middleware/companyAccess.middleware.js";
+
+const router = express.Router();
+const DB_SCHEMA = "app_test";
+
+// Validate positive integer
+const isValidId = (value) =>
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    value <= 2147483647;
+
+// Convert amount into paise
+const toPaise = (value) => {
+    if (
+        !["number", "string"].includes(typeof value) ||
+        !/^\d{1,12}(\.\d{1,2})?$/.test(String(value))
+    ) {
+        const error = new Error("Invalid monetary amount");
+        error.status = 400;
+        throw error;
+    }
+
+    const [whole, fraction = ""] = String(value).split(".");
+
+    return (
+        Number(whole) * 100 +
+        Number(fraction.padEnd(2, "0"))
+    );
+};
+
+const toAmount = (paise) => (paise / 100).toFixed(2);
+
+const badRequest = (message) => {
+    const error = new Error(message);
+    error.status = 400;
+    throw error;
+};
+
+// ========================================
+// POST /api/bookings
+// ========================================
+
+router.post("/", async (req, res) => {
+    let client;
+
+    try {
+        const {
+            company_id,
+            branch_id,
+            customer_id,
+            model_id,
+            colour,
+            accessory_ids = [],
+            include_ew_tecpac = false,
+            booking_amount,
+            payment_type,
+            finance_scheme_id,
+            bank_name,
+            advance = 0,
+            financed = 0,
+            tenure,
+            rate,
+            fame_status,
+            fame_ref,
+            fame_remarks,
+            engine_no,
+            battery_no,
+            batch_no,
+            key_no,
+            chassis_no
+        } = req.body || {};
+
+        // 1. Validate required IDs
+        if (
+            ![
+                company_id,
+                branch_id,
+                customer_id,
+                model_id
+            ].every(isValidId)
+        ) {
+            badRequest(
+                "Valid company_id, branch_id, customer_id and model_id are required"
+            );
+        }
+
+        // 2. Validate vehicle colour
+        if (
+            typeof colour !== "string" ||
+            !colour.trim()
+        ) {
+            badRequest("Vehicle colour is required");
+        }
+
+        // 3. Validate payment type
+        if (!["cash", "finance"].includes(payment_type)) {
+            badRequest(
+                "payment_type must be cash or finance"
+            );
+        }
+
+        // 4. Validate accessory IDs
+        if (
+            !Array.isArray(accessory_ids) ||
+            !accessory_ids.every(isValidId) ||
+            new Set(accessory_ids).size !== accessory_ids.length
+        ) {
+            badRequest(
+                "accessory_ids must contain unique valid IDs"
+            );
+        }
+
+        // 5. Validate extended warranty selection
+        if (typeof include_ew_tecpac !== "boolean") {
+            badRequest(
+                "include_ew_tecpac must be a boolean"
+            );
+        }
+
+        // 6. Validate optional text fields
+        const optionalFields = {
+            bank_name,
+            fame_status,
+            fame_ref,
+            fame_remarks,
+            engine_no,
+            battery_no,
+            batch_no,
+            key_no,
+            chassis_no
+        };
+
+        for (const [field, value] of Object.entries(
+            optionalFields
+        )) {
+            if (
+                value != null &&
+                typeof value !== "string"
+            ) {
+                badRequest(`${field} must be a string`);
+            }
+        }
+
+        // 7. Validate FAME status
+        if (
+            fame_status != null &&
+            !["yes", "no"].includes(fame_status)
+        ) {
+            badRequest(
+                "fame_status must be yes or no"
+            );
+        }
+
+        // 8. Validate monetary amounts
+        const bookingPaise = toPaise(booking_amount);
+        const advancePaise = toPaise(advance);
+        const financedPaise = toPaise(financed);
+
+        if (bookingPaise <= 0) {
+            badRequest(
+                "Booking amount must be greater than zero"
+            );
+        }
+
+        // 9. Resolve authenticated user
+        const userId = await resolveUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Unauthenticated user"
+            });
+        }
+
+        // 10. Check company access
+        if (!(await assertCompanyAccess(
+            req,
+            res,
+            company_id
+        ))) {
+            return;
+        }
+
+        // Start database transaction
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+        // 11. Validate branch
+        const branchResult = await client.query(
+            `SELECT id
+             FROM ${DB_SCHEMA}.branches
+             WHERE company_id = $1
+             AND id = $2`,
+            [company_id, branch_id]
+        );
+
+        if (!branchResult.rowCount) {
+            badRequest("Invalid branch");
+        }
+
+        // 12. Validate customer
+        const customerResult = await client.query(
+            `SELECT id, name
+             FROM ${DB_SCHEMA}.customers
+             WHERE company_id = $1
+             AND id = $2
+             AND branch_id = $3`,
+            [
+                company_id,
+                customer_id,
+                branch_id
+            ]
+        );
+
+        if (!customerResult.rowCount) {
+            badRequest(
+                "Customer not found in selected company and branch"
+            );
+        }
+
+        // 13. Validate vehicle model
+        const modelResult = await client.query(
+            `SELECT id, name
+             FROM ${DB_SCHEMA}.vehicle_models
+             WHERE company_id = $1
+             AND id = $2
+             AND is_active = true`,
+            [company_id, model_id]
+        );
+
+        if (!modelResult.rowCount) {
+            badRequest(
+                "Invalid or inactive vehicle model"
+            );
+        }
+
+        // 14. Fetch latest applicable vehicle price
+        const priceResult = await client.query(
+            `SELECT *
+             FROM ${DB_SCHEMA}.vehicle_prices
+             WHERE company_id = $1
+             AND model_id = $2
+             AND LOWER(TRIM(colour)) = LOWER(TRIM($3))
+             AND (branch_id = $4 OR branch_id IS NULL)
+             AND effective_from <= CURRENT_DATE
+             ORDER BY
+                 (branch_id IS NOT NULL) DESC,
+                 effective_from DESC,
+                 id DESC
+             LIMIT 1`,
+            [
+                company_id,
+                model_id,
+                colour,
+                branch_id
+            ]
+        );
+
+        if (!priceResult.rowCount) {
+            badRequest(
+                "Vehicle price not found for selected model and colour"
+            );
+        }
+
+        const price = priceResult.rows[0];
+
+        // 15. Fetch selected accessories
+        let accessories = [];
+        let optionalAccessoriesPaise = 0;
+
+        if (accessory_ids.length > 0) {
+
+            const accessoryResult = await client.query(
+                `SELECT id, name, brand_type, rate
+                 FROM ${DB_SCHEMA}.accessories
+                 WHERE company_id = $1
+                 AND id = ANY($2::int[])
+                 AND is_active = true
+                 ORDER BY id`,
+                [company_id, accessory_ids]
+            );
+
+            if (
+                accessoryResult.rowCount !==
+                accessory_ids.length
+            ) {
+                badRequest(
+                    "One or more accessories are invalid or inactive"
+                );
+            }
+
+            accessories = accessoryResult.rows;
+
+            optionalAccessoriesPaise =
+                accessories.reduce(
+                    (sum, item) =>
+                        sum + toPaise(item.rate),
+                    0
+                );
+        }
+
+        // 16. Calculate vehicle price
+        const exShowroom = toPaise(price.ex_showroom);
+
+        const subsidy =
+            fame_status === "yes"
+                ? toPaise(price.central_subsidy)
+                : 0;
+
+        const discount = toPaise(price.discount);
+
+        const finalExShowroom =
+            exShowroom - subsidy - discount;
+
+        if (finalExShowroom < 0) {
+            badRequest(
+                "Subsidy and discount exceed ex-showroom price"
+            );
+        }
+
+        const onRoadPrice =
+            finalExShowroom +
+            toPaise(price.handling) +
+            toPaise(price.insurance) +
+            toPaise(price.rto) +
+            toPaise(price.hp);
+
+        const compulsoryAccessories =
+            toPaise(price.compulsory_acc);
+
+        const ewTecpac =
+            include_ew_tecpac
+                ? toPaise(price.ew_tecpac)
+                : 0;
+
+        const total =
+            onRoadPrice +
+            compulsoryAccessories +
+            optionalAccessoriesPaise +
+            ewTecpac;
+
+        if (
+            !Number.isSafeInteger(total) ||
+            total > 99999999999999
+        ) {
+            badRequest(
+                "Total price exceeds allowed range"
+            );
+        }
+
+        if (bookingPaise > total) {
+            badRequest(
+                "Booking amount cannot exceed total price"
+            );
+        }
+
+        // 17. Prepare price snapshot
+        const priceSnapshot = {
+            vehicle_price_id: price.id,
+            model_id,
+            model_name: modelResult.rows[0].name,
+            colour: price.colour,
+            effective_from: price.effective_from,
+
+            ex_showroom: toAmount(exShowroom),
+            central_subsidy: toAmount(subsidy),
+            discount: toAmount(discount),
+
+            final_ex_showroom: toAmount(finalExShowroom),
+
+            handling: price.handling,
+            insurance: price.insurance,
+            rto: price.rto,
+            hp: price.hp,
+
+            on_road_price: toAmount(onRoadPrice),
+
+            compulsory_acc:
+                toAmount(compulsoryAccessories),
+
+            optional_accessories_total:
+                toAmount(optionalAccessoriesPaise),
+
+            include_ew_tecpac,
+            ew_tecpac: toAmount(ewTecpac),
+
+            total: toAmount(total)
+        };
+
+        // 18. Validate finance details
+        let financeSnapshot = null;
+        let selectedSchemeId = null;
+        let financeTenure = null;
+        let financeRate = null;
+
+        if (payment_type === "finance") {
+
+            // Validate tenure
+            if (!isValidId(tenure)) {
+                badRequest(
+                    "Valid EMI tenure is required"
+                );
+            }
+
+            // Validate interest rate
+            if (
+                typeof rate !== "number" ||
+                !Number.isFinite(rate) ||
+                rate < 0 ||
+                rate > 100 ||
+                !/^\d+(\.\d{1,2})?$/.test(String(rate))
+            ) {
+                badRequest(
+                    "Valid interest rate is required"
+                );
+            }
+
+            if (financedPaise <= 0) {
+                badRequest(
+                    "Financed amount must be greater than zero"
+                );
+            }
+
+            if (bookingPaise > advancePaise) {
+                badRequest(
+                    "Booking amount cannot exceed advance amount"
+                );
+            }
+
+            if (advancePaise + financedPaise !== total) {
+                badRequest(
+                    "Advance and financed amounts must equal total price"
+                );
+            }
+
+            let scheme = null;
+
+            // Validate selected finance scheme
+            if (finance_scheme_id != null) {
+
+                if (!isValidId(finance_scheme_id)) {
+                    badRequest(
+                        "Invalid finance_scheme_id"
+                    );
+                }
+
+                const schemeResult = await client.query(
+                    `SELECT *
+                     FROM ${DB_SCHEMA}.finance_schemes
+                     WHERE company_id = $1
+                     AND id = $2
+                     AND CURRENT_DATE BETWEEN
+                         start_date AND end_date`,
+                    [
+                        company_id,
+                        finance_scheme_id
+                    ]
+                );
+
+                if (!schemeResult.rowCount) {
+                    badRequest(
+                        "Invalid or expired finance scheme"
+                    );
+                }
+
+                scheme = schemeResult.rows[0];
+
+                if (tenure > scheme.max_tenure_months) {
+                    badRequest(
+                        "Tenure exceeds finance scheme limit"
+                    );
+                }
+
+                if (Number(scheme.interest_rate) !== rate) {
+                    badRequest(
+                        "Interest rate must match selected scheme"
+                    );
+                }
+
+                selectedSchemeId = scheme.id;
+            }
+
+            const financierName =
+                scheme?.bank_name || bank_name?.trim();
+
+            if (!financierName) {
+                badRequest(
+                    "Bank or financier name is required"
+                );
+            }
+
+            financeTenure = tenure;
+            financeRate = rate;
+
+            financeSnapshot = {
+                finance_scheme_id: selectedSchemeId,
+                bank_name: financierName,
+                scheme_name: scheme?.scheme_name ?? null,
+                advance: toAmount(advancePaise),
+                financed: toAmount(financedPaise),
+                tenure,
+                rate,
+                processing_fee_pct:
+                    scheme?.processing_fee_pct ?? null
+            };
+
+        } else {
+
+            // Finance fields not allowed for cash
+            if (
+                finance_scheme_id != null ||
+                bank_name != null ||
+                tenure != null ||
+                rate != null ||
+                advancePaise !== 0 ||
+                financedPaise !== 0
+            ) {
+                badRequest(
+                    "Finance details are not allowed for cash payment"
+                );
+            }
+        }
+
+        // 19. Initial booking stage
+        const stage = "booked";
+
+        // 20. Insert booking including batch_no
+        const result = await client.query(
+            `INSERT INTO ${DB_SCHEMA}.bookings (
+                company_id,
+                customer_id,
+                branch_id,
+                model_id,
+                executive_user_id,
+                colour,
+                price_snapshot,
+                accessories,
+                total,
+                booking_amount,
+                payment_type,
+                finance_scheme_id,
+                finance_snapshot,
+                advance,
+                financed,
+                tenure,
+                rate,
+                fame_status,
+                fame_ref,
+                fame_remarks,
+                engine_no,
+                battery_no,
+                key_no,
+                chassis_no,
+                stage,
+                batch_no
+            )
+            VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7::jsonb, $8::jsonb, $9, $10,
+                $11, $12, $13::jsonb, $14, $15,
+                $16, $17, $18, $19, $20,
+                $21, $22, $23, $24, $25, $26
+            )
+            RETURNING *`,
+            [
+                company_id,
+                customer_id,
+                branch_id,
+                model_id,
+                userId,
+                price.colour,
+
+                JSON.stringify(priceSnapshot),
+                JSON.stringify(accessories),
+
+                toAmount(total),
+                toAmount(bookingPaise),
+
+                payment_type,
+                selectedSchemeId,
+
+                financeSnapshot
+                    ? JSON.stringify(financeSnapshot)
+                    : null,
+
+                toAmount(advancePaise),
+                toAmount(financedPaise),
+
+                financeTenure,
+                financeRate,
+
+                fame_status ?? null,
+                fame_ref?.trim() || null,
+                fame_remarks?.trim() || null,
+
+                engine_no?.trim() || null,
+                battery_no?.trim() || null,
+                key_no?.trim() || null,
+                chassis_no?.trim() || null,
+
+                stage,
+
+                // Newly added batch number
+                batch_no?.trim() || null
+            ]
+        );
+
+        const booking = result.rows[0];
+
+        // 21. Insert booking event
+        await client.query(
+            `INSERT INTO ${DB_SCHEMA}.booking_events (
+                company_id,
+                booking_id,
+                from_stage,
+                to_stage,
+                by_user,
+                note
+            )
+            VALUES ($1, $2, NULL, $3, $4, $5)`,
+            [
+                company_id,
+                booking.id,
+                stage,
+                userId,
+                "Booking created"
+            ]
+        );
+
+        // Commit transaction
+        await client.query("COMMIT");
+
+        // 22. Success response
+        return res.status(201).json({
+            success: true,
+            message: "Booking created successfully",
+            data: booking
+        });
+
+    } catch (error) {
+
+        if (client) {
+            await client.query("ROLLBACK").catch(() => {});
+        }
+
+        console.error(
+            "Booking API error:",
+            error
+        );
+
+        if (error.status === 400) {
+            return res.status(400).json({
+                success: false,
+                message: error.message
+            });
+        }
+
+        if (error.code === "23503") {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid booking reference"
+            });
+        }
+
+        if (error.code === "23505") {
+            return res.status(409).json({
+                success: false,
+                message: "Booking conflicts with an existing record"
+            });
+        }
+
+        if (["23514", "22003"].includes(error.code)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid booking details"
+            });
+        }
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to create booking"
+        });
+
+    } finally {
+
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+// Keep your existing GET APIs here
+
+export default router;
