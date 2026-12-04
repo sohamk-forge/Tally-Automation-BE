@@ -695,6 +695,234 @@ router.post("/", async (req, res) => {
     }
 });
 
-// Keep your existing GET APIs here
+// Common bookingDetailsQuery
+
+const bookingDetailsQuery = `
+    SELECT
+        b.*,
+        c.customer_code,
+        c.name AS customer_name,
+        c.mobile,
+        TO_CHAR(c.dob, 'YYYY-MM-DD') AS dob,
+        c.gender,
+        c.address,
+        vm.name AS vehicle_model,
+        fs.bank_name AS scheme_bank_name,
+        fs.scheme_name
+
+    FROM ${DB_SCHEMA}.bookings b
+
+    LEFT JOIN ${DB_SCHEMA}.customers c
+        ON c.id = b.customer_id
+        AND c.company_id = b.company_id
+
+    LEFT JOIN ${DB_SCHEMA}.vehicle_models vm
+        ON vm.id = b.model_id
+        AND vm.company_id = b.company_id
+
+    LEFT JOIN ${DB_SCHEMA}.finance_schemes fs
+        ON fs.id = b.finance_scheme_id
+        AND fs.company_id = b.company_id
+`;
+
+// ========================================
+// GET /api/bookings
+// ========================================
+
+router.get("/", async (req, res) => {
+    try {
+        const company_id = Number(req.query.company_id);
+
+        const {
+            branch_id,
+            customer_id,
+            payment_type
+        } = req.query;
+
+        // 1. Validate company ID
+        if (!isValidId(company_id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid company_id is required"
+            });
+        }
+
+        // 2. Check authenticated user
+        const userId = await resolveUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Unauthenticated user"
+            });
+        }
+
+        // 3. Check company access
+        if (!(await assertCompanyAccess(
+            req, res, company_id
+        ))) {
+            return;
+        }
+
+        // 4. Prepare SQL query
+        const values = [company_id];
+
+        let query = `
+            ${bookingDetailsQuery}
+            WHERE b.company_id = $1
+        `;
+
+        // 5. Optional branch filter
+        if (branch_id !== undefined) {
+
+            if (!isValidId(Number(branch_id))) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid branch_id"
+                });
+            }
+
+            values.push(Number(branch_id));
+
+            query += `
+                AND b.branch_id = $${values.length}
+            `;
+        }
+
+        // 6. Optional customer filter
+        if (customer_id !== undefined) {
+
+            if (!isValidId(Number(customer_id))) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid customer_id"
+                });
+            }
+
+            values.push(Number(customer_id));
+
+            query += `
+                AND b.customer_id = $${values.length}
+            `;
+        }
+
+        // 7. Optional payment type filter
+        if (payment_type !== undefined) {
+
+            if (!["cash", "finance"].includes(payment_type)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "payment_type must be cash or finance"
+                });
+            }
+
+            values.push(payment_type);
+
+            query += `
+                AND b.payment_type = $${values.length}
+            `;
+        }
+
+        // 8. Latest bookings first
+        query += ` ORDER BY b.id DESC`;
+
+        // 9. Execute query
+        const result = await pool.query(query, values);
+
+        // 10. Return response
+        return res.status(200).json({
+            success: true,
+            message: "Bookings fetched successfully",
+            total_bookings: result.rows.length,
+            data: result.rows
+        });
+
+    } catch (error) {
+
+        console.error("GET Bookings API error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch bookings"
+        });
+    }
+});
+
+// ========================================
+// GET /api/bookings/:booking_id
+// ========================================
+
+router.get("/:booking_id", async (req, res) => {
+    try {
+        const booking_id = Number(req.params.booking_id);
+        const company_id = Number(req.query.company_id);
+
+        // 1. Validate IDs
+        if (
+            !isValidId(booking_id) ||
+            !isValidId(company_id)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid booking_id and company_id are required"
+            });
+        }
+
+        // 2. Check authenticated user
+        const userId = await resolveUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Unauthenticated user"
+            });
+        }
+
+        // 3. Check company access
+        if (!(await assertCompanyAccess(
+            req, res, company_id
+        ))) {
+            return;
+        }
+
+        // 4. Fetch booking details
+        const result = await pool.query(
+            `
+            ${bookingDetailsQuery}
+
+            WHERE b.id = $1
+            AND b.company_id = $2
+            `,
+            [booking_id, company_id]
+        );
+
+        // 5. Check booking exists
+        if (result.rowCount === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Booking not found"
+            });
+        }
+
+        // 6. Return response
+        return res.status(200).json({
+            success: true,
+            message: "Booking details fetched successfully",
+            data: result.rows[0]
+        });
+
+    } catch (error) {
+
+        console.error(
+            "GET Booking Details API error:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch booking details"
+        });
+    }
+});
 
 export default router;
