@@ -349,4 +349,173 @@ router.get("/onboarding", async (req, res) => {
 });
 
 
+// GET /api/customers/:customer_id?company_id=4
+
+router.get("/:customer_id", async (req, res) => {
+    try {
+        const customer_id = Number(req.params.customer_id);
+        const company_id = Number(req.query.company_id);
+
+        // 1. Validate customer_id and company_id
+        if (
+            !Number.isSafeInteger(customer_id) ||
+            customer_id <= 0 ||
+            !Number.isSafeInteger(company_id) ||
+            company_id <= 0
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid customer_id and company_id are required"
+            });
+        }
+
+        // 2. Check authenticated user
+        const userId = await resolveUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Unauthenticated user"
+            });
+        }
+
+        // 3. Check company access
+        if (!(await assertCompanyAccess(
+            req, res, company_id
+        ))) {
+            return;
+        }
+
+        // 4. Get customer personal details
+        const customerResult = await pool.query(
+            `
+            SELECT
+                id,
+                company_id,
+                branch_id,
+                customer_code,
+                name,
+                mobile,
+                dob,
+                gender,
+                address,
+                created_at,
+                updated_at
+            FROM ${DB_SCHEMA}.customers
+            WHERE id = $1
+            AND company_id = $2
+            `,
+            [customer_id, company_id]
+        );
+
+        // 5. Check customer exists
+        if (customerResult.rowCount === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Customer not found"
+            });
+        }
+
+        // 6. Get booking, vehicle and finance details
+        const bookingResult = await pool.query(
+            `
+            SELECT
+                b.id AS booking_id,
+                b.branch_id,
+                b.batch_no,
+                b.model_id,
+                vm.name AS vehicle_model,
+                b.colour,
+                b.payment_type,
+                b.price_snapshot,
+                b.accessories,
+                b.total,
+                b.booking_amount,
+                b.advance,
+                b.financed,
+                b.tenure,
+                b.rate,
+                b.stage,
+                b.finance_scheme_id,
+                fs.bank_name,
+                fs.scheme_name
+
+            FROM ${DB_SCHEMA}.bookings b
+
+            LEFT JOIN ${DB_SCHEMA}.vehicle_models vm
+                ON vm.id = b.model_id
+                AND vm.company_id = b.company_id
+
+            LEFT JOIN ${DB_SCHEMA}.finance_schemes fs
+                ON fs.id = b.finance_scheme_id
+                AND fs.company_id = b.company_id
+
+            WHERE b.customer_id = $1
+            AND b.company_id = $2
+
+            ORDER BY b.id DESC
+            `,
+            [customer_id, company_id]
+        );
+
+        // 7. Format booking details
+        const bookings = bookingResult.rows.map(row => ({
+            booking_id: row.booking_id,
+            branch_id: row.branch_id,
+            batch_no: row.batch_no,
+            stage: row.stage,
+
+            vehicle: {
+                model_id: row.model_id,
+                model_name: row.vehicle_model,
+                colour: row.colour
+            },
+
+            payment: {
+                payment_type: row.payment_type,
+                total: row.total,
+                booking_amount: row.booking_amount,
+                advance: row.advance,
+                financed: row.financed
+            },
+
+            finance: row.payment_type === "finance"
+                ? {
+                    finance_scheme_id: row.finance_scheme_id,
+                    bank_name: row.bank_name,
+                    scheme_name: row.scheme_name,
+                    tenure: row.tenure,
+                    rate: row.rate
+                }
+                : null,
+
+            price_snapshot: row.price_snapshot,
+            accessories: row.accessories || []
+        }));
+
+        // 8. Return complete customer details
+        return res.status(200).json({
+            success: true,
+            message: "Customer details fetched successfully",
+            data: {
+                customer: customerResult.rows[0],
+                total_bookings: bookings.length,
+                bookings
+            }
+        });
+
+    } catch (error) {
+        console.error(
+            "GET Customer Details API error:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch customer details"
+        });
+    }
+});
+
+
 export default router;
