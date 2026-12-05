@@ -1,0 +1,611 @@
+
+import express from "express";
+import pool from "../db/index.js";
+import { resolveUserId } from "../utils/resolveUserId.js";
+import {
+    assertCompanyAccess
+} from "../middleware/companyAccess.middleware.js";
+
+const router = express.Router();
+const DB_SCHEMA = "app_test";
+
+// ========================================
+// Common validation functions
+// ========================================
+
+const isValidId = (value) =>
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    value <= 2147483647;
+
+const toPaise = (value) => {
+    if (
+        !["number", "string"].includes(typeof value) ||
+        !/^\d{1,12}(\.\d{1,2})?$/.test(String(value))
+    ) {
+        return null;
+    }
+
+    const [whole, fraction = ""] =
+        String(value).split(".");
+
+    return Number(whole) * 100 +
+        Number(fraction.padEnd(2, "0"));
+};
+
+const toAmount = (value) =>
+    (value / 100).toFixed(2);
+
+const fail = (status, message) => {
+    const error = new Error(message);
+    error.status = status;
+    throw error;
+};
+
+// ========================================
+// POST /api/receipts
+// ========================================
+
+router.post("/", async (req, res) => {
+
+    let client;
+
+    try {
+
+        const {
+            company_id,
+            booking_id,
+            amount,
+            mode,
+            narration,
+            request_key
+        } = req.body;
+
+        // 1. Validate required IDs
+
+        if (
+            !isValidId(company_id) ||
+            !isValidId(booking_id)
+        ) {
+            fail(400,
+                "Valid company_id and booking_id are required"
+            );
+        }
+
+        // 2. Validate payment amount
+
+        const amountPaise = toPaise(amount);
+
+        if (
+            amountPaise === null ||
+            amountPaise <= 0
+        ) {
+            fail(400, "Invalid payment amount");
+        }
+
+        // 3. Validate payment mode
+
+        if (mode !== "cash") {
+            fail(400,
+                "Only confirmed cash payments are currently supported"
+            );
+        }
+
+        // 4. Validate request key
+
+        if (
+            typeof request_key !== "string" ||
+            !request_key.trim()
+        ) {
+            fail(400, "request_key is required");
+        }
+
+        if (
+            narration != null &&
+            typeof narration !== "string"
+        ) {
+            fail(400, "Invalid narration");
+        }
+
+        // 5. Authenticate user
+
+        const userId = await resolveUserId(req);
+
+        if (!userId) {
+            fail(401, "Unauthenticated user");
+        }
+
+        // 6. Verify company access
+
+        if (!(await assertCompanyAccess(
+            req, res, company_id
+        ))) {
+            return;
+        }
+
+        // 7. Start database transaction
+
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+        // 8. Fetch and lock booking
+
+        const bookingResult = await client.query(
+            `SELECT *
+             FROM ${DB_SCHEMA}.bookings
+             WHERE company_id = $1
+             AND id = $2
+             FOR UPDATE`,
+            [company_id, booking_id]
+        );
+
+        if (bookingResult.rowCount === 0) {
+            fail(404, "Booking not found");
+        }
+
+        const booking = bookingResult.rows[0];
+
+        // 9. Verify employee permission
+        // Use existing admin role for now
+
+        const roleResult = await client.query(
+            `SELECT 1
+             FROM ${DB_SCHEMA}.member_roles mr
+             JOIN ${DB_SCHEMA}.roles r
+               ON r.id = mr.role_id
+               AND r.company_id = mr.company_id
+             WHERE mr.company_id = $1
+             AND mr.user_id = $2
+             AND mr.revoked_at IS NULL
+             AND (
+                 mr.branch_id IS NULL
+                 OR mr.branch_id = $3
+             )
+             AND r.key = 'admin'
+             LIMIT 1`,
+            [
+                company_id,
+                userId,
+                booking.branch_id
+            ]
+        );
+
+        if (roleResult.rowCount === 0) {
+            fail(403,
+                "You do not have permission to record payments"
+            );
+        }
+
+        // 10. Check duplicate payment request
+
+        const existingReceipt = await client.query(
+            `SELECT *
+             FROM ${DB_SCHEMA}.receipts
+             WHERE company_id = $1
+             AND request_key = $2`,
+            [
+                company_id,
+                request_key.trim()
+            ]
+        );
+
+        if (existingReceipt.rowCount > 0) {
+
+            const receipt = existingReceipt.rows[0];
+
+            if (
+                Number(receipt.booking_id) !== booking_id ||
+                toPaise(receipt.amount) !== amountPaise ||
+                receipt.mode !== mode
+            ) {
+                fail(409,
+                    "Request key is already used for another payment"
+                );
+            }
+
+            await client.query("COMMIT");
+
+            return res.status(200).json({
+                success: true,
+                message: "Receipt already exists",
+                data: receipt
+            });
+        }
+
+        // 11. Validate booking payment type
+
+        if (booking.payment_type !== "cash") {
+            fail(400,
+                "Finance payments are not supported yet"
+            );
+        }
+
+        // 12. Validate booking stage
+
+        if (booking.stage !== "booked") {
+            fail(409,
+                "Booking is not awaiting payment"
+            );
+        }
+
+        // 13. Calculate previously received payments
+        // Convention: posted means confirmed payment.
+        // Verify this convention before deployment.
+
+        const paymentResult = await client.query(
+            `SELECT COALESCE(SUM(amount), 0)
+                AS total_paid
+             FROM ${DB_SCHEMA}.receipts
+             WHERE company_id = $1
+             AND booking_id = $2
+             AND status = 'posted'`,
+            [company_id, booking_id]
+        );
+
+        const totalPaid = toPaise(
+            paymentResult.rows[0].total_paid
+        );
+
+        const totalAmount = toPaise(
+            booking.total
+        );
+
+        if (
+            totalPaid === null ||
+            totalAmount === null
+        ) {
+            fail(409, "Invalid stored payment details");
+        }
+
+        const remainingAmount =
+            totalAmount - totalPaid;
+
+        // 14. Prevent overpayment
+
+        if (amountPaise > remainingAmount) {
+            fail(400,
+                `Payment exceeds remaining amount of ${toAmount(remainingAmount)}`
+            );
+        }
+
+        // 15. Generate receipt number
+
+        const sequenceResult = await client.query(
+            `INSERT INTO ${DB_SCHEMA}.number_sequences (
+                company_id,
+                branch_id,
+                kind,
+                year,
+                last_number
+             )
+             VALUES (
+                $1, $2, 'receipt',
+                EXTRACT(YEAR FROM
+                    NOW() AT TIME ZONE 'Asia/Kolkata'
+                )::integer,
+                1
+             )
+             ON CONFLICT (
+                company_id,
+                branch_id,
+                kind,
+                year
+             )
+             DO UPDATE SET
+                last_number =
+                    number_sequences.last_number + 1,
+                updated_at = NOW()
+
+             RETURNING year, last_number`,
+            [
+                company_id,
+                booking.branch_id
+            ]
+        );
+
+        const sequence = sequenceResult.rows[0];
+
+        const receiptNo =
+            `RCP-${sequence.year}-` +
+            String(sequence.last_number)
+                .padStart(5, "0");
+
+        // 16. Insert receipt
+
+        const receiptResult = await client.query(
+            `INSERT INTO ${DB_SCHEMA}.receipts (
+                company_id,
+                branch_id,
+                booking_id,
+                customer_id,
+                receipt_no,
+                mode,
+                amount,
+                narration,
+                status,
+                request_key,
+                created_by
+             )
+             VALUES (
+                $1, $2, $3, $4,
+                $5, $6, $7, $8,
+                $9, $10, $11
+             )
+             RETURNING *`,
+            [
+                company_id,
+                booking.branch_id,
+                booking_id,
+                booking.customer_id,
+                receiptNo,
+                mode,
+                toAmount(amountPaise),
+                narration?.trim() || null,
+                "posted",
+                request_key.trim(),
+                userId
+            ]
+        );
+
+        const receipt = receiptResult.rows[0];
+
+        // 17. Calculate updated payment
+
+        const updatedPaid =
+            totalPaid + amountPaise;
+
+        const updatedRemaining =
+            totalAmount - updatedPaid;
+
+        let currentStage = booking.stage;
+
+        let progressPercentage = 25;
+
+        // 18. Complete payment stage
+
+        if (updatedRemaining === 0) {
+
+            currentStage = "payment_completed";
+
+            progressPercentage = 50;
+
+            await client.query(
+                `UPDATE ${DB_SCHEMA}.bookings
+                 SET stage = $1,
+                     updated_at = NOW()
+                 WHERE company_id = $2
+                 AND id = $3`,
+                [
+                    currentStage,
+                    company_id,
+                    booking_id
+                ]
+            );
+
+            // 19. Insert booking event
+
+            await client.query(
+                `INSERT INTO ${DB_SCHEMA}.booking_events (
+                    company_id,
+                    booking_id,
+                    from_stage,
+                    to_stage,
+                    by_user,
+                    note
+                 )
+                 VALUES ($1, $2, $3, $4, $5, $6)`,
+                [
+                    company_id,
+                    booking_id,
+                    booking.stage,
+                    currentStage,
+                    userId,
+                    "Full cash payment received"
+                ]
+            );
+        }
+
+        // 20. Commit transaction
+
+        await client.query("COMMIT");
+
+        return res.status(201).json({
+            success: true,
+            message: "Payment recorded successfully",
+
+            data: {
+                receipt,
+
+                payment: {
+                    total_amount: toAmount(totalAmount),
+
+                    total_paid: toAmount(updatedPaid),
+
+                    remaining_amount:
+                        toAmount(updatedRemaining),
+
+                    payment_completed:
+                        updatedRemaining === 0
+                },
+
+                progress: {
+                    current_stage: currentStage,
+
+                    progress_percentage:
+                        progressPercentage,
+
+                    can_allocate_vehicle:
+                        updatedRemaining === 0
+                }
+            }
+        });
+
+    } catch (error) {
+
+        if (client) {
+            await client.query("ROLLBACK");
+        }
+
+        console.error("Receipt API error:", error);
+
+        if (error.code === "23505") {
+            return res.status(409).json({
+                success: false,
+                message: "Duplicate receipt or request key"
+            });
+        }
+
+        return res.status(error.status || 500).json({
+            success: false,
+            message: error.status
+                ? error.message
+                : "Failed to record payment"
+        });
+
+    } finally {
+
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+// ========================================
+// GET /api/receipts
+// GET /api/receipts/:receipt_id
+// ========================================
+
+async function fetchReceipts(req, res) {
+
+    try {
+
+        const companyId =
+            Number(req.query.company_id);
+
+        const receiptId = req.params.receipt_id
+            ? Number(req.params.receipt_id)
+            : null;
+
+        const bookingId = req.query.booking_id
+            ? Number(req.query.booking_id)
+            : null;
+
+        if (
+            !isValidId(companyId) ||
+            (receiptId !== null &&
+                !isValidId(receiptId)) ||
+            (bookingId !== null &&
+                !isValidId(bookingId))
+        ) {
+            fail(400, "Invalid request parameters");
+        }
+
+        const userId = await resolveUserId(req);
+
+        if (!userId) {
+            fail(401, "Unauthenticated user");
+        }
+
+        if (!(await assertCompanyAccess(
+            req, res, companyId
+        ))) {
+            return;
+        }
+
+        const params = [companyId, userId];
+
+        let query = `
+            SELECT
+                r.*,
+                c.name AS customer_name,
+                c.mobile,
+                b.total AS total_amount,
+                b.payment_type,
+                b.colour,
+                vm.name AS vehicle_model
+
+            FROM ${DB_SCHEMA}.receipts r
+
+            JOIN ${DB_SCHEMA}.customers c
+              ON c.id = r.customer_id
+              AND c.company_id = r.company_id
+
+            JOIN ${DB_SCHEMA}.bookings b
+              ON b.id = r.booking_id
+              AND b.company_id = r.company_id
+
+            JOIN ${DB_SCHEMA}.vehicle_models vm
+              ON vm.id = b.model_id
+              AND vm.company_id = b.company_id
+
+            WHERE r.company_id = $1
+
+            AND EXISTS (
+                SELECT 1
+                FROM ${DB_SCHEMA}.member_roles mr
+                JOIN ${DB_SCHEMA}.roles roles
+                  ON roles.id = mr.role_id
+                  AND roles.company_id = mr.company_id
+                WHERE mr.company_id = r.company_id
+                AND mr.user_id = $2
+                AND mr.revoked_at IS NULL
+                AND (
+                    mr.branch_id IS NULL
+                    OR mr.branch_id = r.branch_id
+                )
+                AND roles.key IN ('admin', 'accountant')
+            )
+        `;
+
+        if (receiptId !== null) {
+            params.push(receiptId);
+            query += ` AND r.id = $${params.length}`;
+        }
+
+        if (bookingId !== null) {
+            params.push(bookingId);
+            query += ` AND r.booking_id = $${params.length}`;
+        }
+
+        query += " ORDER BY r.id DESC";
+
+        const result = await pool.query(
+            query,
+            params
+        );
+
+        if (
+            receiptId !== null &&
+            result.rowCount === 0
+        ) {
+            fail(404, "Receipt not found");
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Receipts fetched successfully",
+            count: result.rowCount,
+            data: receiptId !== null
+                ? result.rows[0]
+                : result.rows
+        });
+
+    } catch (error) {
+
+        console.error("GET Receipt API error:", error);
+
+        return res.status(error.status || 500).json({
+            success: false,
+            message: error.status
+                ? error.message
+                : "Failed to fetch receipts"
+        });
+    }
+}
+
+router.get("/", fetchReceipts);
+
+router.get("/:receipt_id", fetchReceipts);
+
+export default router;

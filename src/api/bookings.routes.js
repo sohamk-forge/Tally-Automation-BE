@@ -925,4 +925,206 @@ router.get("/:booking_id", async (req, res) => {
     }
 });
 
+
+
+// ========================================
+// GET /api/bookings/:booking_id/progress
+// ========================================
+
+router.get("/:booking_id/progress", async (req, res) => {
+
+    try {
+
+        const booking_id = Number(req.params.booking_id);
+        const company_id = Number(req.query.company_id);
+
+        // 1. Validate IDs
+        if (
+            !isValidId(booking_id) ||
+            !isValidId(company_id)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid booking_id and company_id are required"
+            });
+        }
+
+        // 2. Check authenticated user
+        const userId = await resolveUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Unauthenticated user"
+            });
+        }
+
+        // 3. Check company access
+        if (!(await assertCompanyAccess(
+            req, res, company_id
+        ))) {
+            return;
+        }
+
+        // 4. Fetch booking details
+        const result = await pool.query(
+            `
+            ${bookingDetailsQuery}
+
+            WHERE b.id = $1
+            AND b.company_id = $2
+            `,
+            [booking_id, company_id]
+        );
+
+        if (result.rowCount === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Booking not found"
+            });
+        }
+
+        const booking = result.rows[0];
+
+        // 5. Define booking stages
+        const stages = [
+            {
+                key: "booked",
+                label: "Customer Onboarding",
+                percentage: 25
+            },
+            {
+                key: "payment_completed",
+                label: "Cashier Payment",
+                percentage: 50
+            },
+            {
+                key: "allocated",
+                label: "Manager Bike Allocation",
+                percentage: 75
+            },
+            {
+                key: "delivered",
+                label: "Vehicle Delivery",
+                percentage: 100
+            }
+        ];
+
+        // 6. Find current stage
+        const currentIndex = stages.findIndex(
+            stage => stage.key === booking.stage
+        );
+
+        if (currentIndex === -1) {
+            return res.status(409).json({
+                success: false,
+                message: "Invalid booking stage"
+            });
+        }
+
+        // 7. Calculate progress
+        const progressPercentage =
+            stages[currentIndex].percentage;
+
+        const progressStages = stages.map(
+            (stage, index) => ({
+                stage: stage.key,
+                label: stage.label,
+                percentage: stage.percentage,
+
+                completed: index <= currentIndex,
+
+                status:
+                    index <= currentIndex
+                        ? "completed"
+                        : index === currentIndex + 1
+                            ? "in_progress"
+                            : "pending"
+            })
+        );
+
+        // 8. Fetch booking event history
+        const history = await pool.query(
+            `
+            SELECT
+                id,
+                from_stage,
+                to_stage,
+                by_user,
+                note,
+                created_at
+
+            FROM ${DB_SCHEMA}.booking_events
+
+            WHERE company_id = $1
+            AND booking_id = $2
+
+            ORDER BY id ASC
+            `,
+            [company_id, booking_id]
+        );
+
+        // 9. Return progress response
+        return res.status(200).json({
+            success: true,
+            message: "Booking progress fetched successfully",
+
+            data: {
+
+                booking_id: booking.id,
+                company_id: booking.company_id,
+                branch_id: booking.branch_id,
+
+                customer_id: booking.customer_id,
+                customer_name: booking.customer_name,
+                mobile: booking.mobile,
+
+                model_id: booking.model_id,
+                vehicle_model: booking.vehicle_model,
+                colour: booking.colour,
+
+                payment_type: booking.payment_type,
+
+                total_amount: booking.total,
+                booking_amount: booking.booking_amount,
+
+                advance: booking.advance,
+                financed: booking.financed,
+
+                current_stage: booking.stage,
+
+                progress_percentage: progressPercentage,
+
+                completed_stages: currentIndex + 1,
+                total_stages: stages.length,
+
+                stages: progressStages,
+
+                allocation: {
+                    chassis_no: booking.chassis_no,
+                    engine_no: booking.engine_no,
+                    battery_no: booking.battery_no,
+                    key_no: booking.key_no,
+                    batch_no: booking.batch_no
+                },
+
+                history: history.rows
+            }
+        });
+
+    } catch (error) {
+
+        console.error(
+            "GET Booking Progress API error:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch booking progress"
+        });
+    }
+});
+
+
 export default router;
