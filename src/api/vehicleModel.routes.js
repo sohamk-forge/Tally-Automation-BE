@@ -7,15 +7,18 @@ import {
 const router = express.Router();
 
 // POST /api/vehicle-models
+
 router.post("/", async (req, res) => {
     try {
         const {
             company_id,
             name,
+            color,
+            units_in_stock = 0,
             is_active = true
         } = req.body;
 
-        // Validate company ID
+        // 1. Validate company ID
         if (
             !Number.isInteger(company_id) ||
             company_id <= 0
@@ -26,7 +29,14 @@ router.post("/", async (req, res) => {
             });
         }
 
-        // Validate vehicle model name
+        // 2. Check company access
+        if (!(await assertCompanyAccess(
+            req, res, company_id
+        ))) {
+            return;
+        }
+
+        // 3. Validate vehicle model name
         if (
             typeof name !== "string" ||
             !name.trim()
@@ -37,7 +47,30 @@ router.post("/", async (req, res) => {
             });
         }
 
-        // Validate active status
+        // 4. Validate vehicle color
+        if (
+            typeof color !== "string" ||
+            !color.trim()
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Vehicle color is required"
+            });
+        }
+
+        // 5. Validate units in stock
+        if (
+            !Number.isInteger(units_in_stock) ||
+            units_in_stock < 0 ||
+            units_in_stock > 2147483647
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "units_in_stock must be a valid non-negative integer"
+            });
+        }
+
+        // 6. Validate active status
         if (typeof is_active !== "boolean") {
             return res.status(400).json({
                 success: false,
@@ -45,7 +78,7 @@ router.post("/", async (req, res) => {
             });
         }
 
-        // Check whether company exists
+        // 7. Check company existence
         const companyResult = await pool.query(
             `SELECT id
              FROM app_test.companies
@@ -60,7 +93,7 @@ router.post("/", async (req, res) => {
             });
         }
 
-        // Check duplicate vehicle model
+        // 8. Check duplicate vehicle model
         const existingModel = await pool.query(
             `SELECT id
              FROM app_test.vehicle_models
@@ -76,22 +109,27 @@ router.post("/", async (req, res) => {
             });
         }
 
-        // Insert vehicle model
+        // 9. Insert vehicle model
         const result = await pool.query(
             `INSERT INTO app_test.vehicle_models (
                 company_id,
                 name,
+                color,
+                units_in_stock,
                 is_active
             )
-            VALUES ($1, $2, $3)
+            VALUES ($1, $2, $3, $4, $5)
             RETURNING *`,
             [
                 company_id,
                 name.trim(),
+                color.trim(),
+                units_in_stock,
                 is_active
             ]
         );
 
+        // 10. Success response
         return res.status(201).json({
             success: true,
             message: "Vehicle model created successfully",
@@ -112,6 +150,16 @@ router.post("/", async (req, res) => {
             return res.status(400).json({
                 success: false,
                 message: "Invalid company reference"
+            });
+        }
+
+        if (
+            error.code === "23514" ||
+            error.code === "22003"
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid vehicle model data"
             });
         }
 
