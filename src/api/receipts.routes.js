@@ -518,6 +518,7 @@ async function fetchReceipts(req, res) {
         let query = `
             SELECT
                 r.*,
+                c.customer_code,
                 c.name AS customer_name,
                 c.mobile,
                 b.total AS total_amount,
