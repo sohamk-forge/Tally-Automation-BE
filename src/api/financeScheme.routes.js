@@ -35,7 +35,8 @@ router.post("/", async (req, res) => {
             max_tenure_months,
             processing_fee_pct = 0,
             start_date,
-            end_date
+            end_date,
+            do_number
         } = req.body;
 
         // 1. Validate company ID
@@ -70,6 +71,17 @@ router.post("/", async (req, res) => {
                 message: "Scheme name is required"
             });
         }
+
+        // Validate DO number
+        if (
+            typeof do_number !== "string" ||
+            !do_number.trim()
+        ) {
+          return res.status(400).json({
+         success: false,
+         message: "DO number is required"
+        });
+      }
 
         // 4. Validate interest rate
         if (
@@ -201,35 +213,37 @@ router.post("/", async (req, res) => {
         }
 
         // 13. Insert finance scheme
-        const result = await pool.query(
-            `INSERT INTO app_test.finance_schemes (
-                company_id,
-                bank_name,
-                scheme_name,
-                interest_rate,
-                max_tenure_months,
-                processing_fee_pct,
-                start_date,
-                end_date,
-                created_by
-            )
-            VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $7, $8, $9
-            )
-            RETURNING *`,
-            [
-                company_id,
-                bank_name.trim(),
-                scheme_name.trim(),
-                interest_rate,
-                max_tenure_months,
-                processing_fee_pct,
-                start_date,
-                end_date,
-                createdBy
-            ]
-        );
+const result = await pool.query(
+    `INSERT INTO app_test.finance_schemes (
+        company_id,
+        bank_name,
+        scheme_name,
+        interest_rate,
+        max_tenure_months,
+        processing_fee_pct,
+        start_date,
+        end_date,
+        created_by,
+        do_number
+    )
+    VALUES (
+        $1, $2, $3, $4, $5,
+        $6, $7, $8, $9, $10
+    )
+    RETURNING *`,
+    [
+        company_id,
+        bank_name.trim(),
+        scheme_name.trim(),
+        interest_rate,
+        max_tenure_months,
+        processing_fee_pct,
+        start_date,
+        end_date,
+        createdBy,
+        do_number.trim()
+    ]
+);
 
         // 14. Return success response
         return res.status(201).json({
