@@ -471,6 +471,146 @@ router.post("/", async (req, res) => {
     }
 });
 
+
+// ========================================
+// GET /api/receipts/customer-payments
+// ========================================
+
+router.get("/customer-payments", async (req, res) => {
+    try {
+        const companyId = Number(req.query.company_id);
+
+        const bookingId = req.query.booking_id !== undefined
+            ? Number(req.query.booking_id)
+            : null;
+
+        // 1. Validate request parameters
+        if (
+            !isValidId(companyId) ||
+            (bookingId !== null && !isValidId(bookingId))
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid company_id or booking_id"
+            });
+        }
+
+        // 2. Resolve logged-in user
+        const userId = await resolveUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Unauthenticated user"
+            });
+        }
+
+        // 3. Validate company access
+        if (!(await assertCompanyAccess(
+            req, res, companyId
+        ))) {
+            return;
+        }
+
+        const params = [companyId, userId];
+
+        // 4. Fetch customer payment details
+        let query = `
+            SELECT
+                c.id AS customer_id,
+                c.customer_code,
+                c.name AS customer_name,
+                b.id AS booking_id,
+                b.total AS total_amount,
+
+                COALESCE(p.total_paid, 0)
+                    AS advance_amount,
+
+                (
+                    b.total - COALESCE(p.total_paid, 0)
+                ) AS remaining_amount
+
+            FROM ${DB_SCHEMA}.bookings b
+
+            JOIN ${DB_SCHEMA}.customers c
+                ON c.id = b.customer_id
+                AND c.company_id = b.company_id
+
+            LEFT JOIN (
+                SELECT
+                    company_id,
+                    booking_id,
+                    SUM(amount) AS total_paid
+
+                FROM ${DB_SCHEMA}.receipts
+
+                WHERE status = 'posted'
+                    AND company_id = $1
+
+                GROUP BY company_id, booking_id
+
+            ) p
+                ON p.booking_id = b.id
+                AND p.company_id = b.company_id
+
+            WHERE b.company_id = $1
+                AND b.payment_type = 'cash'
+
+            AND EXISTS (
+                SELECT 1
+                FROM ${DB_SCHEMA}.member_roles mr
+
+                JOIN ${DB_SCHEMA}.roles roles
+                    ON roles.id = mr.role_id
+                    AND roles.company_id = mr.company_id
+
+                WHERE mr.company_id = b.company_id
+                    AND mr.user_id = $2
+                    AND mr.revoked_at IS NULL
+
+                    AND (
+                        mr.branch_id IS NULL
+                        OR mr.branch_id = b.branch_id
+                    )
+
+                    AND roles.key IN (
+                        'admin', 'accountant'
+                    )
+            )
+        `;
+
+        // 5. Optional booking filter
+        if (bookingId !== null) {
+            params.push(bookingId);
+
+            query += ` AND b.id = $${params.length}`;
+        }
+
+        query += " ORDER BY b.id DESC";
+
+        const result = await pool.query(query, params);
+
+        // 6. Return response
+        return res.status(200).json({
+            success: true,
+            message: "Customer payment details fetched successfully",
+            count: result.rowCount,
+            data: result.rows
+        });
+
+    } catch (error) {
+        console.error(
+            "GET Customer Payment API error:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch customer payment details"
+        });
+    }
+});
+
 // ========================================
 // GET /api/receipts
 // GET /api/receipts/:receipt_id
