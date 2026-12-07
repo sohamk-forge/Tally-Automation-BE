@@ -72,7 +72,13 @@ router.post("/", async (req, res) => {
             battery_no,
             batch_no,
             key_no,
-            chassis_no
+            chassis_no,
+            exchange,
+            exchange_bike,
+            exchange_reg_no,
+            exchange_noc,
+            exchange_rc_book,
+            exchange_amount
         } = req.body || {};
 
         // 1. Validate required IDs
@@ -154,6 +160,34 @@ router.post("/", async (req, res) => {
             badRequest(
                 "fame_status must be yes or no"
             );
+        }
+
+        // Validate exchange selection and conditional details
+        if (typeof exchange !== "boolean") {
+            badRequest("exchange is required and must be a boolean");
+        }
+
+        let exchangePaise = null;
+        if (exchange) {
+            if (typeof exchange_bike !== "string" || !exchange_bike.trim()) {
+                badRequest("exchange_bike is required");
+            }
+            if (typeof exchange_reg_no !== "string" || !exchange_reg_no.trim()) {
+                badRequest("exchange_reg_no is required");
+            }
+            if (typeof exchange_noc !== "boolean") {
+                badRequest("exchange_noc is required and must be a boolean");
+            }
+            if (typeof exchange_rc_book !== "boolean") {
+                badRequest("exchange_rc_book is required and must be a boolean");
+            }
+            if (exchange_amount == null) {
+                badRequest("exchange_amount is required");
+            }
+            exchangePaise = toPaise(exchange_amount);
+            if (exchangePaise <= 0) {
+                badRequest("exchange_amount must be greater than zero");
+            }
         }
 
         // 8. Validate monetary amounts
@@ -558,14 +592,21 @@ router.post("/", async (req, res) => {
                 key_no,
                 chassis_no,
                 stage,
-                batch_no
+                batch_no,
+                exchange,
+                exchange_bike,
+                exchange_reg_no,
+                exchange_noc,
+                exchange_rc_book,
+                exchange_amount
             )
             VALUES (
                 $1, $2, $3, $4, $5,
                 $6, $7::jsonb, $8::jsonb, $9, $10,
                 $11, $12, $13::jsonb, $14, $15,
                 $16, $17, $18, $19, $20,
-                $21, $22, $23, $24, $25, $26
+                $21, $22, $23, $24, $25, $26,
+                $27, $28, $29, $30, $31, $32
             )
             RETURNING *`,
             [
@@ -607,7 +648,13 @@ router.post("/", async (req, res) => {
                 stage,
 
                 // Newly added batch number
-                batch_no?.trim() || null
+                batch_no?.trim() || null,
+                exchange,
+                exchange ? exchange_bike.trim() : null,
+                exchange ? exchange_reg_no.trim().toUpperCase() : null,
+                exchange ? exchange_noc : null,
+                exchange ? exchange_rc_book : null,
+                exchange ? toAmount(exchangePaise) : null
             ]
         );
 
@@ -635,6 +682,15 @@ router.post("/", async (req, res) => {
 
         // Commit transaction
         await client.query("COMMIT");
+
+        // Omit exchange details when no exchange was selected
+        if (!booking.exchange) {
+            delete booking.exchange_bike;
+            delete booking.exchange_reg_no;
+            delete booking.exchange_noc;
+            delete booking.exchange_rc_book;
+            delete booking.exchange_amount;
+        }
 
         // 22. Success response
         return res.status(201).json({
