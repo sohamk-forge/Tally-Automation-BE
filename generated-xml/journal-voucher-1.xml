@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<ENVELOPE>
+
+  <HEADER>
+    <TALLYREQUEST>Import Data</TALLYREQUEST>
+  </HEADER>
+
+  <BODY>
+
+    <IMPORTDATA>
+
+      <REQUESTDESC>
+
+        <REPORTNAME>Vouchers</REPORTNAME>
+
+        <STATICVARIABLES>
+          <SVCURRENTCOMPANY>Abc Enterprises</SVCURRENTCOMPANY>
+        </STATICVARIABLES>
+
+      </REQUESTDESC>
+
+      <REQUESTDATA>
+
+        <TALLYMESSAGE>
+
+          <VOUCHER VCHTYPE="Journal" ACTION="Create">
+
+            <DATE>20261130</DATE>
+
+            
+
+            <VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>
+
+            <NARRATION></NARRATION>
+
+            
+        <ALLLEDGERENTRIES.LIST>
+          <LEDGERNAME>11486152</LEDGERNAME>
+          <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+          <AMOUNT>-20000.00</AMOUNT>
+        </ALLLEDGERENTRIES.LIST>
+      
+        <ALLLEDGERENTRIES.LIST>
+          <LEDGERNAME>Cash</LEDGERNAME>
+          <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+          <AMOUNT>20000.00</AMOUNT>
+        </ALLLEDGERENTRIES.LIST>
+      
+
+          </VOUCHER>
+
+        </TALLYMESSAGE>
+
+      </REQUESTDATA>
+
+    </IMPORTDATA>
+
+  </BODY>
+
+</ENVELOPE>
