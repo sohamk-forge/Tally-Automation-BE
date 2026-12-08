@@ -598,7 +598,8 @@ router.post("/", async (req, res) => {
                 exchange_reg_no,
                 exchange_noc,
                 exchange_rc_book,
-                exchange_amount
+                exchange_amount,
+                exchange_status
             )
             VALUES (
                 $1, $2, $3, $4, $5,
@@ -606,7 +607,7 @@ router.post("/", async (req, res) => {
                 $11, $12, $13::jsonb, $14, $15,
                 $16, $17, $18, $19, $20,
                 $21, $22, $23, $24, $25, $26,
-                $27, $28, $29, $30, $31, $32
+                $27, $28, $29, $30, $31, $32, $33
             )
             RETURNING *`,
             [
@@ -654,7 +655,8 @@ router.post("/", async (req, res) => {
                 exchange ? exchange_reg_no.trim().toUpperCase() : null,
                 exchange ? exchange_noc : null,
                 exchange ? exchange_rc_book : null,
-                exchange ? toAmount(exchangePaise) : null
+                exchange ? toAmount(exchangePaise) : null,
+                exchange ? "pending" : "not_applicable"
             ]
         );
 
