@@ -41,6 +41,45 @@ const badRequest = (message) => {
     throw error;
 };
 
+
+const hasExchangeRole = async (
+    db,
+    userId,
+    companyId,
+    branchId,
+    roles
+) => {
+
+    const result = await db.query(`
+        SELECT 1
+        FROM ${DB_SCHEMA}.member_roles mr
+
+        JOIN ${DB_SCHEMA}.roles r
+            ON r.id = mr.role_id
+            AND r.company_id = mr.company_id
+
+        WHERE mr.user_id = $1
+        AND mr.company_id = $2
+        AND mr.revoked_at IS NULL
+        AND r.is_active = true
+        AND r.key = ANY($3::text[])
+
+        AND (
+            mr.branch_id IS NULL
+            OR mr.branch_id = $4
+        )
+
+        LIMIT 1
+    `, [
+        userId,
+        companyId,
+        roles,
+        branchId
+    ]);
+
+    return result.rowCount > 0;
+};
+
 // ========================================
 // POST /api/bookings
 // ========================================
@@ -907,6 +946,111 @@ router.get("/", async (req, res) => {
 });
 
 // ========================================
+// GET /api/bookings/exchange-pending
+// ========================================
+
+router.get("/exchange-pending", async (req, res) => {
+
+    try {
+
+        const companyId = Number(req.query.company_id);
+
+        if (!isValidId(companyId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid company_id is required"
+            });
+        }
+
+        const userId = await resolveUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Unauthenticated user"
+            });
+        }
+
+        if (!(await assertCompanyAccess(
+            req, res, companyId
+        ))) {
+            return;
+        }
+
+        const result = await pool.query(`
+            SELECT
+                b.id AS booking_id,
+                b.company_id,
+                b.branch_id,
+                b.customer_id,
+
+                c.name AS customer_name,
+                c.mobile AS customer_mobile,
+
+                b.executive_user_id,
+                b.exchange_bike,
+                b.exchange_reg_no,
+                b.exchange_noc,
+                b.exchange_rc_book,
+                b.exchange_amount,
+                b.exchange_status,
+                b.exchange_revision_count,
+                b.exchange_remarks,
+                b.created_at
+
+            FROM ${DB_SCHEMA}.bookings b
+
+            LEFT JOIN ${DB_SCHEMA}.customers c
+                ON c.id = b.customer_id
+                AND c.company_id = b.company_id
+
+            WHERE b.company_id = $1
+            AND b.exchange = true
+            AND b.exchange_status = 'pending'
+
+            AND EXISTS (
+                SELECT 1
+                FROM ${DB_SCHEMA}.member_roles mr
+
+                JOIN ${DB_SCHEMA}.roles r
+                    ON r.id = mr.role_id
+                    AND r.company_id = mr.company_id
+
+                WHERE mr.user_id = $2
+                AND mr.company_id = b.company_id
+                AND mr.revoked_at IS NULL
+                AND r.is_active = true
+                AND r.key IN ('admin', 'manager')
+
+                AND (
+                    mr.branch_id IS NULL
+                    OR mr.branch_id = b.branch_id
+                )
+            )
+
+            ORDER BY b.id DESC
+
+        `, [companyId, userId]);
+
+        return res.status(200).json({
+            success: true,
+            message: "Pending exchanges fetched successfully",
+            total: result.rowCount,
+            data: result.rows
+        });
+
+    } catch (error) {
+
+        console.error("Pending exchange error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch pending exchanges"
+        });
+    }
+});
+
+// ========================================
 // GET /api/bookings/:booking_id
 // ========================================
 
@@ -1181,6 +1325,544 @@ router.get("/:booking_id/progress", async (req, res) => {
             success: false,
             message: "Failed to fetch booking progress"
         });
+    }
+});
+
+
+// ========================================
+// PATCH /api/bookings/:booking_id/exchange-approval
+// ========================================
+
+router.patch("/:booking_id/exchange-approval", async (req, res) => {
+
+    let client;
+
+    try {
+
+        const bookingId = Number(req.params.booking_id);
+
+        const {
+            company_id,
+            status,
+            broker_id,
+            remarks
+        } = req.body || {};
+
+        // 1. Validate IDs
+
+        if (
+            !isValidId(bookingId) ||
+            !isValidId(company_id)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid booking_id and company_id are required"
+            });
+        }
+
+        // 2. Validate approval status
+
+        if (!["approved", "rejected"].includes(status)) {
+            return res.status(400).json({
+                success: false,
+                message: "Status must be approved or rejected"
+            });
+        }
+
+        if (
+            remarks != null &&
+            typeof remarks !== "string"
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Remarks must be a string"
+            });
+        }
+
+        // 3. Broker required for approval
+
+        if (
+            status === "approved" &&
+            !isValidId(broker_id)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid broker_id is required for approval"
+            });
+        }
+
+        // 4. Remarks required for rejection
+
+        if (
+            status === "rejected" &&
+            !remarks?.trim()
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Rejection remarks are required"
+            });
+        }
+
+        // 5. Authentication
+
+        const userId = await resolveUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Unauthenticated user"
+            });
+        }
+
+        if (!(await assertCompanyAccess(
+            req, res, company_id
+        ))) {
+            return;
+        }
+
+        // 6. Start transaction
+
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+        // 7. Fetch and lock booking
+
+        const bookingResult = await client.query(`
+            SELECT *
+            FROM ${DB_SCHEMA}.bookings
+
+            WHERE id = $1
+            AND company_id = $2
+
+            FOR UPDATE
+        `, [bookingId, company_id]);
+
+        if (!bookingResult.rowCount) {
+
+            await client.query("ROLLBACK");
+
+            return res.status(404).json({
+                success: false,
+                message: "Booking not found"
+            });
+        }
+
+        const booking = bookingResult.rows[0];
+
+        // 8. Check manager/admin permission
+
+        const allowed = await hasExchangeRole(
+            client,
+            userId,
+            company_id,
+            booking.branch_id,
+            ["admin", "manager"]
+        );
+
+        if (!allowed) {
+
+            await client.query("ROLLBACK");
+
+            return res.status(403).json({
+                success: false,
+                message: "Manager or admin access required"
+            });
+        }
+
+        // 9. Check exchange eligibility
+
+        if (!booking.exchange) {
+
+            await client.query("ROLLBACK");
+
+            return res.status(400).json({
+                success: false,
+                message: "This booking does not have an exchange bike"
+            });
+        }
+
+        if (booking.exchange_status !== "pending") {
+
+            await client.query("ROLLBACK");
+
+            return res.status(409).json({
+                success: false,
+                message: "Only pending exchanges can be reviewed"
+            });
+        }
+
+        // 10. Validate broker
+
+        let selectedBrokerId = null;
+
+        if (status === "approved") {
+
+            const brokerResult = await client.query(`
+                SELECT id
+                FROM ${DB_SCHEMA}.brokers
+
+                WHERE id = $1
+                AND company_id = $2
+                AND is_active = true
+
+                FOR SHARE
+            `, [broker_id, company_id]);
+
+            if (!brokerResult.rowCount) {
+
+                await client.query("ROLLBACK");
+
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid or inactive broker"
+                });
+            }
+
+            selectedBrokerId = broker_id;
+        }
+
+        // 11. Update exchange approval
+
+        const result = await client.query(`
+            UPDATE ${DB_SCHEMA}.bookings
+
+            SET exchange_status = $1,
+                broker_id = $2,
+                exchange_reviewed_by = $3,
+                exchange_reviewed_at = NOW(),
+                exchange_remarks = $4,
+                updated_at = NOW()
+
+            WHERE id = $5
+            AND company_id = $6
+
+            RETURNING *
+        `, [
+            status,
+            selectedBrokerId,
+            userId,
+            remarks?.trim() || null,
+            bookingId,
+            company_id
+        ]);
+
+        // 12. Save booking history
+
+        await client.query(`
+            INSERT INTO ${DB_SCHEMA}.booking_events (
+                company_id,
+                booking_id,
+                from_stage,
+                to_stage,
+                by_user,
+                note
+            )
+
+            VALUES ($1, $2, $3, $3, $4, $5)
+        `, [
+            company_id,
+            bookingId,
+            booking.stage,
+            userId,
+            JSON.stringify({
+                action: "exchange_review",
+                previous_status: booking.exchange_status,
+                new_status: status,
+                exchange_amount: booking.exchange_amount,
+                broker_id: selectedBrokerId,
+                remarks: remarks?.trim() || null
+            })
+        ]);
+
+        await client.query("COMMIT");
+
+        return res.status(200).json({
+            success: true,
+            message: `Exchange ${status} successfully`,
+            data: result.rows[0]
+        });
+
+    } catch (error) {
+
+        if (client) {
+            await client.query("ROLLBACK")
+                .catch(console.error);
+        }
+
+        console.error("Exchange approval error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to review exchange"
+        });
+
+    } finally {
+
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+
+// ========================================
+// PATCH /api/bookings/:booking_id/exchange-revision
+// ========================================
+
+router.patch("/:booking_id/exchange-revision", async (req, res) => {
+
+    let client;
+
+    try {
+
+        const bookingId = Number(req.params.booking_id);
+
+        const {
+            company_id,
+            exchange_amount,
+            remarks
+        } = req.body || {};
+
+        // 1. Validate IDs
+
+        if (
+            !isValidId(bookingId) ||
+            !isValidId(company_id)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid booking_id and company_id are required"
+            });
+        }
+
+        // 2. Validate revised amount
+
+        const exchangePaise = toPaise(exchange_amount);
+
+        if (exchangePaise <= 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Exchange amount must be greater than zero"
+            });
+        }
+
+        if (
+            typeof remarks !== "string" ||
+            !remarks.trim()
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Revision remarks are required"
+            });
+        }
+
+        // 3. Authentication
+
+        const userId = await resolveUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Unauthenticated user"
+            });
+        }
+
+        if (!(await assertCompanyAccess(
+            req, res, company_id
+        ))) {
+            return;
+        }
+
+        // 4. Start transaction
+
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+        // 5. Fetch booking
+
+        const bookingResult = await client.query(`
+            SELECT *
+            FROM ${DB_SCHEMA}.bookings
+
+            WHERE id = $1
+            AND company_id = $2
+
+            FOR UPDATE
+        `, [bookingId, company_id]);
+
+        if (!bookingResult.rowCount) {
+
+            await client.query("ROLLBACK");
+
+            return res.status(404).json({
+                success: false,
+                message: "Booking not found"
+            });
+        }
+
+        const booking = bookingResult.rows[0];
+
+        // 6. Check salesman role
+
+        const allowed = await hasExchangeRole(
+            client,
+            userId,
+            company_id,
+            booking.branch_id,
+            ["admin", "salesman"]
+        );
+
+        if (!allowed) {
+
+            await client.query("ROLLBACK");
+
+            return res.status(403).json({
+                success: false,
+                message: "Salesman or admin access required"
+            });
+        }
+
+        // 7. Only assigned salesman can revise
+
+        if (
+            Number(booking.executive_user_id) !==
+            Number(userId)
+        ) {
+
+            await client.query("ROLLBACK");
+
+            return res.status(403).json({
+                success: false,
+                message: "Only the assigned salesman can revise this exchange"
+            });
+        }
+
+        // 8. Validate exchange status
+
+        if (!booking.exchange) {
+
+            await client.query("ROLLBACK");
+
+            return res.status(400).json({
+                success: false,
+                message: "No exchange bike found"
+            });
+        }
+
+        if (booking.exchange_status !== "rejected") {
+
+            await client.query("ROLLBACK");
+
+            return res.status(409).json({
+                success: false,
+                message: "Only rejected exchanges can be revised"
+            });
+        }
+
+        // 9. Prevent same amount revision
+
+        const previousPaise = toPaise(
+            booking.exchange_amount
+        );
+
+        if (previousPaise === exchangePaise) {
+
+            await client.query("ROLLBACK");
+
+            return res.status(400).json({
+                success: false,
+                message: "Revised amount must be different from previous amount"
+            });
+        }
+
+        // 10. Update exchange amount and reset approval
+
+        const result = await client.query(`
+            UPDATE ${DB_SCHEMA}.bookings
+
+            SET exchange_amount = $1,
+                exchange_status = 'pending',
+                broker_id = NULL,
+                exchange_reviewed_by = NULL,
+                exchange_reviewed_at = NULL,
+                exchange_remarks = NULL,
+                exchange_revised_by = $2,
+                exchange_revised_at = NOW(),
+                exchange_revision_count =
+                    exchange_revision_count + 1,
+                updated_at = NOW()
+
+            WHERE id = $3
+            AND company_id = $4
+
+            RETURNING *
+        `, [
+            toAmount(exchangePaise),
+            userId,
+            bookingId,
+            company_id
+        ]);
+
+        // 11. Save previous and revised amount in history
+
+        await client.query(`
+            INSERT INTO ${DB_SCHEMA}.booking_events (
+                company_id,
+                booking_id,
+                from_stage,
+                to_stage,
+                by_user,
+                note
+            )
+
+            VALUES ($1, $2, $3, $3, $4, $5)
+        `, [
+            company_id,
+            bookingId,
+            booking.stage,
+            userId,
+            JSON.stringify({
+                action: "exchange_revision",
+                previous_status: "rejected",
+                new_status: "pending",
+                previous_amount: booking.exchange_amount,
+                revised_amount: toAmount(exchangePaise),
+                previous_rejection_remarks: booking.exchange_remarks,
+                revision_remarks: remarks.trim()
+            })
+        ]);
+
+        await client.query("COMMIT");
+
+        return res.status(200).json({
+            success: true,
+            message: "Exchange revised and submitted for approval",
+            data: result.rows[0]
+        });
+
+    } catch (error) {
+
+        if (client) {
+            await client.query("ROLLBACK")
+                .catch(console.error);
+        }
+
+        console.error("Exchange revision error:", error);
+
+        return res.status(error.status === 400 ? 400 : 500).json({
+            success: false,
+            message: error.status === 400
+                ? error.message
+                : "Failed to revise exchange"
+        });
+
+    } finally {
+
+        if (client) {
+            client.release();
+        }
     }
 });
 
