@@ -234,6 +234,8 @@ import bookingsRoutes from "./api/bookings.routes.js";
 
 import receiptsRoutes from "./api/receipts.routes.js";
 
+import brokersRoutes from "./api/brokers.routes.js";
+
 import itTeamRoutes from "./api/itTeam.routes.js";
 
 import invitesRoutes
@@ -753,6 +755,12 @@ app.use(
     "/api/receipts",
     ...requireSessionAndCompany(),
     receiptsRoutes
+);
+
+app.use(
+    "/api/brokers",
+    requireSessionOrApiKey(),
+    brokersRoutes
 );
 
 app.use("/api/v1/proforma", ...requireSessionAndCompany(), proformaRoutes);
