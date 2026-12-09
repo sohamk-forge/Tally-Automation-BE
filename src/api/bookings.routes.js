@@ -2119,6 +2119,283 @@ router.get("/allocation-pending", async (req, res) => {
 });
 
 
+
+
+
+// ========================================
+// GET /api/bookings/payment-overdue
+// Fetch allocated bookings with overdue payments
+// ========================================
+
+router.get("/payment-overdue", async (req, res) => {
+
+    try {
+
+        // 1. Validate company and branch IDs
+
+        const companyId = Number(req.query.company_id);
+
+        const branchId = req.query.branch_id !== undefined
+            ? Number(req.query.branch_id)
+            : null;
+
+        if (
+            !isValidId(companyId) ||
+            (branchId !== null && !isValidId(branchId))
+        ) {
+
+            return res.status(400).json({
+                success: false,
+                message: "Invalid company_id or branch_id"
+            });
+        }
+
+
+        // 2. Authenticate user
+
+        const auth = await authForCompany(
+            req,
+            res,
+            companyId
+        );
+
+        if (!auth) return;
+
+
+        // 3. Prepare query parameters
+
+        const params = [
+            companyId,
+            auth.userId,
+            ALLOCATE_ROLES
+        ];
+
+
+        // 4. Fetch overdue bookings
+
+        let query = `
+
+            SELECT
+
+                b.id AS booking_id,
+                b.company_id,
+                b.branch_id,
+                b.customer_id,
+
+                c.name AS customer_name,
+                c.mobile AS customer_mobile,
+
+                b.model_id,
+                vm.name AS vehicle_model,
+                b.colour,
+
+                b.chassis_no,
+                b.key_no,
+                b.batch_no,
+
+                b.payment_type,
+                b.total,
+                b.booking_amount,
+
+                COALESCE(p.total_paid, 0)
+                    AS total_paid,
+
+                GREATEST(
+                    b.total - COALESCE(p.total_paid, 0),
+                    0
+                ) AS remaining_amount,
+
+                b.stage,
+                b.allocation_status,
+
+                b.allocated_at,
+                b.allocated_by,
+                b.payment_due_at,
+
+                NOW() - b.payment_due_at
+                    AS overdue_duration,
+
+                FLOOR(
+                    EXTRACT(
+                        EPOCH FROM
+                        (NOW() - b.payment_due_at)
+                    ) / 3600
+                )::integer AS overdue_hours,
+
+                'overdue' AS payment_status,
+
+                b.owner_request_status,
+                b.exchange_status
+
+            FROM ${DB_SCHEMA}.bookings b
+
+
+            LEFT JOIN ${DB_SCHEMA}.customers c
+
+                ON c.id = b.customer_id
+
+                AND c.company_id = b.company_id
+
+
+            LEFT JOIN ${DB_SCHEMA}.vehicle_models vm
+
+                ON vm.id = b.model_id
+
+                AND vm.company_id = b.company_id
+
+
+            LEFT JOIN (
+
+                SELECT
+                    company_id,
+                    booking_id,
+                    SUM(amount) AS total_paid
+
+                FROM ${DB_SCHEMA}.receipts
+
+                WHERE company_id = $1
+
+                AND status = 'posted'
+
+                GROUP BY company_id, booking_id
+
+            ) p
+
+                ON p.booking_id = b.id
+
+                AND p.company_id = b.company_id
+
+
+            WHERE b.company_id = $1
+
+
+            -- Cash bookings only
+
+            AND b.payment_type = 'cash'
+
+
+            -- Vehicle must be allocated
+
+            AND b.allocation_status IN (
+                'allocated',
+                'expired'
+            )
+
+            AND b.allocated_at IS NOT NULL
+
+            AND b.delivered_at IS NULL
+
+            AND b.stage <> 'delivered'
+
+
+            -- Payment deadline must be exceeded
+
+            AND b.payment_due_at IS NOT NULL
+
+            AND b.payment_due_at <= NOW()
+
+
+            -- Outstanding payment must exist
+
+            AND COALESCE(p.total_paid, 0) < b.total
+
+
+            -- Manager or admin branch access
+
+            AND EXISTS (
+
+                SELECT 1
+
+                FROM ${DB_SCHEMA}.member_roles mr
+
+                JOIN ${DB_SCHEMA}.roles r
+
+                    ON r.id = mr.role_id
+
+                    AND r.company_id = mr.company_id
+
+                WHERE mr.user_id = $2
+
+                AND mr.company_id = b.company_id
+
+                AND mr.revoked_at IS NULL
+
+                AND r.is_active = true
+
+                AND r.key = ANY($3::text[])
+
+                AND (
+
+                    mr.branch_id IS NULL
+
+                    OR mr.branch_id = b.branch_id
+                )
+            )
+        `;
+
+
+        // 5. Optional branch filter
+
+        if (branchId !== null) {
+
+            params.push(branchId);
+
+            query += `
+                AND b.branch_id = $${params.length}
+            `;
+        }
+
+
+        // 6. Oldest overdue payment first
+
+        query += `
+            ORDER BY
+                b.payment_due_at ASC,
+                b.id ASC
+        `;
+
+
+        // 7. Execute query
+
+        const result = await pool.query(
+            query,
+            params
+        );
+
+
+        // 8. Return response
+
+        return res.status(200).json({
+
+            success: true,
+
+            message:
+                "Overdue payment bookings fetched successfully",
+
+            total: result.rowCount,
+
+            data: result.rows
+        });
+
+
+    } catch (error) {
+
+        console.error(
+            "Overdue payment API error:",
+            error
+        );
+
+        return res.status(500).json({
+
+            success: false,
+
+            message:
+                "Failed to fetch overdue payment bookings"
+        });
+    }
+});
+
+
 // ========================================
 // PATCH /api/bookings/:booking_id/allocate
 // Manager allocates the bike. The owner already approved, so the queue and
