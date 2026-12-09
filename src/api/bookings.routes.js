@@ -2125,185 +2125,601 @@ router.get("/allocation-pending", async (req, res) => {
 // payment checks do not apply. Creates the pending gate pass.
 // ========================================
 
+
+// ========================================
+// PATCH /api/bookings/:booking_id/allocate
+// Regular and owner-approved allocation
+// ========================================
+
 router.patch("/:booking_id/allocate", async (req, res) => {
 
     let client;
 
     try {
 
+        // 1. Extract request details
+
         const bookingId = Number(req.params.booking_id);
+
         const body = req.body || {};
+
         const company_id = Number(body.company_id);
+
         const chassisNo = cleanText(body.chassis_no);
         const keyNo = cleanText(body.key_no);
         const batchNo = cleanText(body.batch_no);
 
-        if (!isValidId(bookingId) || !isValidId(company_id)) {
+
+        // 2. Validate IDs
+
+        if (
+            !isValidId(bookingId) ||
+            !isValidId(company_id)
+        ) {
             return res.status(400).json({
                 success: false,
                 message: "Valid booking_id and company_id are required"
             });
         }
 
+
+        // 3. Validate vehicle details
+
         if (!chassisNo || !keyNo || !batchNo) {
+
             return res.status(400).json({
                 success: false,
                 message: "chassis_no, key_no and batch_no are required"
             });
         }
 
-        const auth = await authForCompany(req, res, company_id);
+
+        // Common error helper
+
+        const fail = (status, message) => {
+
+            const error = new Error(message);
+
+            error.status = status;
+
+            throw error;
+        };
+
+
+        // 4. Authenticate user
+
+        const auth = await authForCompany(
+            req,
+            res,
+            company_id
+        );
+
         if (!auth) return;
+
         const { userId } = auth;
 
+
+        // 5. Start transaction
+
         client = await pool.connect();
+
         await client.query("BEGIN");
+
+
+        // 6. Fetch and lock booking
 
         const found = await client.query(`
             SELECT *
             FROM ${DB_SCHEMA}.bookings
+
             WHERE id = $1
             AND company_id = $2
+
             FOR UPDATE
-        `, [bookingId, company_id]);
+        `, [
+            bookingId,
+            company_id
+        ]);
 
         if (!found.rowCount) {
-            await client.query("ROLLBACK");
-            return res.status(404).json({
-                success: false,
-                message: "Booking not found"
-            });
+            fail(404, "Booking not found");
         }
 
         const booking = found.rows[0];
 
+
+        // 7. Verify manager or admin access
+
         if (!(await hasExchangeRole(
-            client, userId, company_id, booking.branch_id, ALLOCATE_ROLES
+            client,
+            userId,
+            company_id,
+            booking.branch_id,
+            ALLOCATE_ROLES
         ))) {
-            await client.query("ROLLBACK");
-            return res.status(403).json({
-                success: false,
-                message: "Manager or admin access required"
-            });
+
+            fail(
+                403,
+                "Manager or admin access required"
+            );
         }
 
-        if (booking.owner_request_status !== "approved") {
-            await client.query("ROLLBACK");
-            return res.status(409).json({
-                success: false,
-                message: "Only owner-approved bookings can be allocated here"
-            });
+
+        // 8. Prevent duplicate allocation
+
+        if (
+            booking.allocated_at ||
+            booking.delivered_at ||
+            !["pending", "released"].includes(
+                booking.allocation_status
+            )
+        ) {
+
+            fail(
+                409,
+                "Booking is already allocated or unavailable"
+            );
         }
 
-        if (booking.allocated_at || booking.stage === "delivered") {
-            await client.query("ROLLBACK");
-            return res.status(409).json({
-                success: false,
-                message: "Booking is already allocated"
-            });
+
+        // 9. Validate booking stage
+
+        if (![
+            "booked",
+            "booking_paid",
+            "payment_completed",
+            "do_received"
+        ].includes(booking.stage)) {
+
+            fail(
+                409,
+                "Booking stage is not eligible for allocation"
+            );
         }
 
-        const dup = await client.query(`
-            SELECT 1
-            FROM ${DB_SCHEMA}.bookings
+
+        // 10. Validate exchange approval
+
+        if (![
+            "not_applicable",
+            "approved"
+        ].includes(booking.exchange_status)) {
+
+            fail(
+                409,
+                "Exchange approval is required before allocation"
+            );
+        }
+
+
+        // 11. Serialize allocation within company
+
+        await client.query(`
+            SELECT pg_advisory_xact_lock(
+                $1::integer,
+                $2::integer
+            )
+        `, [
+            20261209,
+            company_id
+        ]);
+
+
+        // 12. Calculate actual posted payments
+
+        const paymentResult = await client.query(`
+            SELECT
+                COALESCE(SUM(amount), 0)
+                    AS total_paid
+
+            FROM ${DB_SCHEMA}.receipts
+
             WHERE company_id = $1
-            AND chassis_no = $2
-            AND id <> $3
-            LIMIT 1
-        `, [company_id, chassisNo, bookingId]);
+            AND booking_id = $2
+            AND status = 'posted'
+        `, [
+            company_id,
+            bookingId
+        ]);
 
-        if (dup.rowCount) {
-            await client.query("ROLLBACK");
-            return res.status(409).json({
-                success: false,
-                message: "Chassis number is already allocated"
-            });
+        const totalPaid = toPaise(
+            paymentResult.rows[0].total_paid
+        );
+
+        const totalAmount = toPaise(
+            booking.total
+        );
+
+        const bookingAmount = toPaise(
+            booking.booking_amount
+        );
+
+        const remainingAmount = Math.max(
+            0,
+            totalAmount - totalPaid
+        );
+
+        const isFullyPaid =
+            remainingAmount === 0;
+
+
+        // 13. Determine allocation eligibility
+
+        const isOwnerApproved =
+            booking.owner_request_status === "approved";
+
+        const isCashEligible =
+            booking.payment_type === "cash" &&
+            totalPaid >= bookingAmount &&
+            totalPaid > 0;
+
+        const isFinanceEligible =
+            booking.payment_type === "finance" &&
+            Boolean(booking.do_received_at) &&
+            Boolean(cleanText(booking.do_number));
+
+
+        if (
+            !isOwnerApproved &&
+            !isCashEligible &&
+            !isFinanceEligible
+        ) {
+
+            fail(
+                409,
+                "Booking payment or finance DO confirmation is required"
+            );
         }
+
+
+        // 14. Determine allocation source
+
+        let allocationSource;
+
+        if (isOwnerApproved) {
+
+            allocationSource = "owner_approved";
+
+        } else if (isCashEligible) {
+
+            allocationSource = "cash_booking_paid";
+
+        } else {
+
+            allocationSource = "finance_do_received";
+        }
+
+
+        // 15. Validate FIFO allocation queue
+        // Owner-approved bookings bypass FIFO
+
+        if (!isOwnerApproved) {
+
+            const queueResult = await client.query(`
+                SELECT b.id AS booking_id
+
+                FROM ${DB_SCHEMA}.bookings b
+
+                LEFT JOIN (
+
+                    SELECT
+                        company_id,
+                        booking_id,
+                        SUM(amount) AS total_paid
+
+                    FROM ${DB_SCHEMA}.receipts
+
+                    WHERE company_id = $1
+                    AND status = 'posted'
+
+                    GROUP BY company_id, booking_id
+
+                ) p
+
+                    ON p.booking_id = b.id
+                    AND p.company_id = b.company_id
+
+
+                WHERE b.company_id = $1
+
+                AND b.branch_id = $2
+
+                AND b.model_id = $3
+
+                AND LOWER(TRIM(b.colour)) =
+                    LOWER(TRIM($4))
+
+                AND b.allocation_status IN (
+                    'pending',
+                    'released'
+                )
+
+                AND b.allocated_at IS NULL
+
+                AND b.delivered_at IS NULL
+
+                AND b.stage IN (
+                    'booked',
+                    'booking_paid',
+                    'payment_completed',
+                    'do_received'
+                )
+
+                AND b.exchange_status IN (
+                    'not_applicable',
+                    'approved'
+                )
+
+                AND (
+
+                    b.owner_request_status = 'approved'
+
+                    OR
+
+                    (
+                        b.payment_type = 'cash'
+
+                        AND COALESCE(p.total_paid, 0)
+                            >= b.booking_amount
+
+                        AND COALESCE(p.total_paid, 0) > 0
+                    )
+
+                    OR
+
+                    (
+                        b.payment_type = 'finance'
+
+                        AND b.do_received_at IS NOT NULL
+
+                        AND NULLIF(
+                            TRIM(b.do_number), ''
+                        ) IS NOT NULL
+                    )
+                )
+
+                ORDER BY
+                    b.created_at ASC,
+                    b.id ASC
+
+                LIMIT 1
+
+            `, [
+                company_id,
+                booking.branch_id,
+                booking.model_id,
+                booking.colour
+            ]);
+
+            const firstBooking =
+                queueResult.rows[0];
+
+            if (
+                firstBooking &&
+                firstBooking.booking_id !== bookingId
+            ) {
+
+                fail(
+                    409,
+                    `Booking ${firstBooking.booking_id} must be allocated first`
+                );
+            }
+        }
+
+
+        // 16. Prevent duplicate chassis number
+
+        const duplicate = await client.query(`
+            SELECT id
+
+            FROM ${DB_SCHEMA}.bookings
+
+            WHERE company_id = $1
+
+            AND UPPER(TRIM(chassis_no)) =
+                UPPER(TRIM($2))
+
+            AND id <> $3
+
+            LIMIT 1
+        `, [
+            company_id,
+            chassisNo,
+            bookingId
+        ]);
+
+        if (duplicate.rowCount) {
+
+            fail(
+                409,
+                "Chassis number is already allocated"
+            );
+        }
+
+
+        // 17. Determine payment deadline
+        // Apply 48-hour deadline to unpaid cash bookings
+
+        const requiresPaymentDeadline =
+            booking.payment_type === "cash" &&
+            !isFullyPaid;
+
+
+        // 18. Update booking allocation
 
         const updated = await client.query(`
             UPDATE ${DB_SCHEMA}.bookings
 
             SET chassis_no = $1,
+
                 key_no = $2,
+
                 batch_no = $3,
+
                 stage = 'allocated',
+
+                allocation_status = 'allocated',
+
                 allocated_at = NOW(),
+
                 allocated_by = $4,
+
+                payment_due_at = CASE
+
+                    WHEN $7::boolean = true
+
+                    THEN NOW() + INTERVAL '48 hours'
+
+                    ELSE NULL
+
+                END,
+
+                allocation_released_at = NULL,
+
+                allocation_released_by = NULL,
+
+                allocation_release_reason = NULL,
+
+                handover_scheduled_at = NULL,
+
+                handover_scheduled_by = NULL,
+
+                handover_remarks = NULL,
+
+                allocation_approved_at = NULL,
+
+                allocation_approved_by = NULL,
+
                 updated_at = NOW()
 
             WHERE id = $5
+
             AND company_id = $6
 
             RETURNING *
-        `, [chassisNo, keyNo, batchNo, userId, bookingId, company_id]);
-
-        // The accountant can now issue the gate pass
-        const gp = await client.query(`
-            INSERT INTO ${DB_SCHEMA}.vehicle_gate_passes (
-                company_id, branch_id, booking_id, customer_id,
-                status, source, created_by
-            )
-            VALUES ($1, $2, $3, $4, 'pending', 'allocation', $5)
-
-            ON CONFLICT (company_id, booking_id) DO NOTHING
-
-            RETURNING id
         `, [
-            company_id,
-            booking.branch_id,
+            chassisNo.toUpperCase(),
+            keyNo,
+            batchNo,
+            userId,
             bookingId,
-            booking.customer_id,
-            userId
+            company_id,
+            requiresPaymentDeadline
         ]);
+
+
+        // 19. Record booking event
 
         await client.query(`
             INSERT INTO ${DB_SCHEMA}.booking_events (
-                company_id, booking_id, from_stage, to_stage, by_user, note
+
+                company_id,
+                booking_id,
+                from_stage,
+                to_stage,
+                by_user,
+                note
             )
-            VALUES ($1, $2, $3, 'allocated', $4, $5)
+
+            VALUES (
+                $1, $2, $3, 'allocated', $4, $5
+            )
         `, [
             company_id,
             bookingId,
             booking.stage,
             userId,
+
             JSON.stringify({
+
                 action: "bike_allocated",
-                chassis_no: chassisNo,
+
+                allocation_source: allocationSource,
+
+                chassis_no: chassisNo.toUpperCase(),
+
                 key_no: keyNo,
+
                 batch_no: batchNo,
-                gate_pass_id: gp.rows[0]?.id ?? null
+
+                total_paid: toAmount(totalPaid),
+
+                remaining_amount:
+                    toAmount(remainingAmount),
+
+                payment_due_at:
+                    updated.rows[0].payment_due_at
             })
         ]);
 
+
+        // Gate pass will be handled during
+        // final allocation approval.
+
+
+        // 20. Commit transaction
+
         await client.query("COMMIT");
 
+
+        // 21. Return response
+
         return res.status(200).json({
+
             success: true,
+
             message: "Bike allocated successfully",
+
             data: {
+
                 ...updated.rows[0],
-                gate_pass_id: gp.rows[0]?.id ?? null
+
+                allocation_source: allocationSource,
+
+                total_paid: toAmount(totalPaid),
+
+                remaining_amount:
+                    toAmount(remainingAmount),
+
+                payment_completed: isFullyPaid,
+
+                gate_pass_id: null
             }
         });
+
 
     } catch (error) {
 
         if (client) {
-            await client.query("ROLLBACK").catch(console.error);
+
+            await client.query("ROLLBACK")
+                .catch(console.error);
         }
 
         if (error.code === "23505") {
+
             return res.status(409).json({
+
                 success: false,
+
                 message: "Chassis number is already allocated"
             });
         }
 
-        console.error("Allocate booking error:", error);
+        console.error(
+            "Allocate booking error:",
+            error
+        );
 
-        return res.status(500).json({
+        return res.status(
+            error.status || 500
+        ).json({
+
             success: false,
-            message: "Failed to allocate bike"
+
+            message: error.status
+                ? error.message
+                : "Failed to allocate bike"
         });
 
     } finally {
@@ -2313,6 +2729,7 @@ router.patch("/:booking_id/allocate", async (req, res) => {
         }
     }
 });
+
 
 // ========================================
 // PATCH /api/bookings/:booking_id/deliver
