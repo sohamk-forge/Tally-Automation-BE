@@ -1498,6 +1498,309 @@ const DELIVER_ROLES = ["accountant", "admin"];
 const cleanText = (v) =>
     typeof v === "string" && v.trim() ? v.trim() : null;
 
+
+
+// ========================================
+// PATCH /api/bookings/:booking_id/do-received
+// Confirm finance delivery order received
+// ========================================
+
+router.patch("/:booking_id/do-received", async (req, res) => {
+
+    let client;
+
+    try {
+
+        // 1. Extract request parameters
+
+        const bookingId = Number(req.params.booking_id);
+
+        const {
+            company_id,
+            do_number
+        } = req.body || {};
+
+
+        // 2. Validate required IDs
+
+        if (
+            !isValidId(bookingId) ||
+            !isValidId(company_id)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid booking_id and company_id are required"
+            });
+        }
+
+
+        // 3. Validate DO number
+
+        const doNumber = cleanText(do_number);
+
+        if (!doNumber) {
+            return res.status(400).json({
+                success: false,
+                message: "DO number is required"
+            });
+        }
+
+        if (doNumber.length > 100) {
+            return res.status(400).json({
+                success: false,
+                message: "DO number cannot exceed 100 characters"
+            });
+        }
+
+
+        // 4. Authenticate and verify company access
+
+        const auth = await authForCompany(
+            req,
+            res,
+            company_id
+        );
+
+        if (!auth) return;
+
+        const { userId } = auth;
+
+
+        // 5. Start transaction
+
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+
+        // 6. Fetch and lock booking
+
+        const found = await client.query(`
+            SELECT *
+            FROM ${DB_SCHEMA}.bookings
+            WHERE id = $1
+            AND company_id = $2
+            FOR UPDATE
+        `, [
+            bookingId,
+            company_id
+        ]);
+
+        if (!found.rowCount) {
+
+            await client.query("ROLLBACK");
+
+            return res.status(404).json({
+                success: false,
+                message: "Booking not found"
+            });
+        }
+
+        const booking = found.rows[0];
+
+
+        // 7. Verify employee permission
+
+        const hasPermission = await hasExchangeRole(
+            client,
+            userId,
+            company_id,
+            booking.branch_id,
+            ["admin", "accountant"]
+        );
+
+        if (!hasPermission) {
+
+            await client.query("ROLLBACK");
+
+            return res.status(403).json({
+                success: false,
+                message: "Admin or accountant access required"
+            });
+        }
+
+
+        // 8. Verify finance booking
+
+        if (booking.payment_type !== "finance") {
+
+            await client.query("ROLLBACK");
+
+            return res.status(400).json({
+                success: false,
+                message: "DO confirmation is only applicable to finance bookings"
+            });
+        }
+
+
+        // 9. Prevent confirmation after delivery
+
+        if (
+            booking.stage === "delivered" ||
+            booking.delivered_at ||
+            booking.allocation_status === "delivered"
+        ) {
+
+            await client.query("ROLLBACK");
+
+            return res.status(409).json({
+                success: false,
+                message: "Vehicle is already delivered"
+            });
+        }
+
+
+        // 10. Prevent duplicate DO confirmation
+
+        if (booking.do_received_at) {
+
+            if (booking.do_number === doNumber) {
+
+                await client.query("COMMIT");
+
+                return res.status(200).json({
+                    success: true,
+                    message: "DO is already confirmed",
+                    data: booking
+                });
+            }
+
+            await client.query("ROLLBACK");
+
+            return res.status(409).json({
+                success: false,
+                message: "A different DO number is already confirmed for this booking"
+            });
+        }
+
+
+        // 11. Validate booking stage
+
+        const allowedStages = [
+            "booked",
+            "booking_paid",
+            "payment_completed",
+            "do_received",
+            "allocated",
+            "handover_scheduled"
+        ];
+
+        if (!allowedStages.includes(booking.stage)) {
+
+            await client.query("ROLLBACK");
+
+            return res.status(409).json({
+                success: false,
+                message: "Booking is not eligible for DO confirmation"
+            });
+        }
+
+
+        // 12. Determine updated stage
+
+        let currentStage = booking.stage;
+
+        if (
+            ["booked", "booking_paid"].includes(
+                booking.stage
+            ) &&
+            !booking.allocated_at
+        ) {
+            currentStage = "do_received";
+        }
+
+
+        // 13. Update DO details
+
+        const updated = await client.query(`
+            UPDATE ${DB_SCHEMA}.bookings
+
+            SET do_number = $1,
+                do_received_at = NOW(),
+                do_received_by = $2,
+                stage = $3,
+                updated_at = NOW()
+
+            WHERE id = $4
+            AND company_id = $5
+
+            RETURNING *
+        `, [
+            doNumber,
+            userId,
+            currentStage,
+            bookingId,
+            company_id
+        ]);
+
+
+        // 14. Insert booking event
+
+        await client.query(`
+            INSERT INTO ${DB_SCHEMA}.booking_events (
+                company_id,
+                booking_id,
+                from_stage,
+                to_stage,
+                by_user,
+                note
+            )
+
+            VALUES ($1, $2, $3, $4, $5, $6)
+        `, [
+            company_id,
+            bookingId,
+            booking.stage,
+            currentStage,
+            userId,
+            JSON.stringify({
+                action: "do_received",
+                do_number: doNumber,
+                message: "Finance delivery order received"
+            })
+        ]);
+
+
+        // 15. Commit transaction
+
+        await client.query("COMMIT");
+
+
+        // 16. Return success response
+
+        return res.status(200).json({
+            success: true,
+            message: "DO received successfully",
+            data: updated.rows[0]
+        });
+
+
+    } catch (error) {
+
+        if (client) {
+            await client.query("ROLLBACK")
+                .catch(console.error);
+        }
+
+        console.error(
+            "DO received API error:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to confirm DO received"
+        });
+
+    } finally {
+
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+
 // ========================================
 // GET /api/bookings/allocation-pending
 // Owner-approved bookings waiting for the manager to allocate a bike
