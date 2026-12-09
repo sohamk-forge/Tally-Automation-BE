@@ -33,7 +33,14 @@ router.post("/", verifySession(), async (req, res) => {
     const invite = await createInvite(userId, email, role);
 
     await Passwordless.signInUp({ tenantId: "public", email });
-    const inviteLink = await Passwordless.createMagicLink({ tenantId: "public", email });
+    // createMagicLink has no request of its own, so tell appInfo.origin
+    // (config/supertokens.js) which frontend the inviter is using; otherwise
+    // the link falls back to the first FRONTEND_URL entry.
+    const inviteLink = await Passwordless.createMagicLink({
+      tenantId: "public",
+      email,
+      userContext: { frontendOrigin: req.headers.origin },
+    });
 
     await sendInviteEmail(email, inviteLink);
 
