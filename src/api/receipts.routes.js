@@ -146,8 +146,9 @@ router.post("/", async (req, res) => {
 
         const booking = bookingResult.rows[0];
 
-        // 9. Verify employee permission
-        // Use existing admin role for now
+
+// 9. Verify employee permission
+// Admin and accountant can record payments
 
         const roleResult = await client.query(
             `SELECT 1
@@ -162,7 +163,7 @@ router.post("/", async (req, res) => {
                  mr.branch_id IS NULL
                  OR mr.branch_id = $3
              )
-             AND r.key = 'admin'
+             AND r.key IN ('admin', 'accountant')
              LIMIT 1`,
             [
                 company_id,
@@ -221,53 +222,101 @@ router.post("/", async (req, res) => {
             );
         }
 
-        // 12. Validate booking stage
+       // 12. Validate booking stage
 
-        if (booking.stage !== "booked") {
-            fail(409,
-                "Booking is not awaiting payment"
-            );
-        }
+const allowedPaymentStages = [
+    "booked",
+    "booking_paid",
+    "payment_completed",
+    "allocated",
+    "handover_scheduled"
+];
 
-        // 13. Calculate previously received payments
-        // Convention: posted means confirmed payment.
-        // Verify this convention before deployment.
+if (
+    booking.delivered_at ||
+    booking.allocation_status === "delivered"
+) {
+    fail(409, "Vehicle is already delivered");
+}
 
-        const paymentResult = await client.query(
-            `SELECT COALESCE(SUM(amount), 0)
-                AS total_paid
-             FROM ${DB_SCHEMA}.receipts
-             WHERE company_id = $1
-             AND booking_id = $2
-             AND status = 'posted'`,
-            [company_id, booking_id]
-        );
+if (!allowedPaymentStages.includes(booking.stage)) {
+    fail(409,
+        "Booking is not eligible for payment"
+    );
+}
 
-        const totalPaid = toPaise(
-            paymentResult.rows[0].total_paid
-        );
+       
+// 13. Calculate previously received payments
 
-        const totalAmount = toPaise(
-            booking.total
-        );
+const paymentResult = await client.query(
+    `SELECT
+        COALESCE(
+            SUM(amount) FILTER (
+                WHERE status = 'posted'
+            ), 0
+        ) AS total_paid,
 
-        if (
-            totalPaid === null ||
-            totalAmount === null
-        ) {
-            fail(409, "Invalid stored payment details");
-        }
+        COALESCE(
+            SUM(amount) FILTER (
+                WHERE status IN ('queued', 'processing')
+            ), 0
+        ) AS pending_amount
 
-        const remainingAmount =
-            totalAmount - totalPaid;
+     FROM ${DB_SCHEMA}.receipts
+     WHERE company_id = $1
+     AND booking_id = $2`,
+    [company_id, booking_id]
+);
 
-        // 14. Prevent overpayment
+const totalPaid = toPaise(
+    paymentResult.rows[0].total_paid
+);
 
-        if (amountPaise > remainingAmount) {
-            fail(400,
-                `Payment exceeds remaining amount of ${toAmount(remainingAmount)}`
-            );
-        }
+const pendingAmount = toPaise(
+    paymentResult.rows[0].pending_amount
+);
+
+const totalAmount = toPaise(
+    booking.total
+);
+
+const bookingAmount = toPaise(
+    booking.booking_amount
+);
+
+if (
+    totalPaid === null ||
+    pendingAmount === null ||
+    totalAmount === null ||
+    bookingAmount === null ||
+    bookingAmount > totalAmount
+) {
+    fail(409, "Invalid stored payment details");
+}
+
+const remainingAmount = Math.max(
+    0,
+    totalAmount - totalPaid
+);
+
+const availableAmount = Math.max(
+    0,
+    remainingAmount - pendingAmount
+);
+
+// 14. Prevent overpayment
+
+if (remainingAmount === 0) {
+    fail(409, "Booking payment is already completed");
+}
+
+if (amountPaise > availableAmount) {
+    fail(
+        400,
+        `Payment exceeds available remaining amount of ${toAmount(availableAmount)}`
+    );
+}
+
 
         // 15. Generate receipt number
 
@@ -350,96 +399,182 @@ router.post("/", async (req, res) => {
 
         const receipt = receiptResult.rows[0];
 
-        // 17. Calculate updated payment
+      
+// 17. Calculate updated payment
 
-        const updatedPaid =
-            totalPaid + amountPaise;
+const updatedPaid = totalPaid + amountPaise;
 
-        const updatedRemaining =
-            totalAmount - updatedPaid;
+const updatedRemaining = Math.max(
+    0,
+    totalAmount - updatedPaid
+);
 
-        let currentStage = booking.stage;
+const isBookingPaid =
+    updatedPaid >= bookingAmount &&
+    updatedPaid > 0;
 
-        let progressPercentage = 25;
+const isFullyPaid =
+    updatedRemaining === 0;
 
-        // 18. Complete payment stage
+let currentStage = booking.stage;
 
-        if (updatedRemaining === 0) {
+let eventNote = null;
 
-            currentStage = "payment_completed";
+// 18. Update payment stage
 
-            progressPercentage = 50;
+const earlyPaymentStages = [
+    "booked",
+    "booking_paid",
+    "payment_completed"
+];
 
-            await client.query(
-                `UPDATE ${DB_SCHEMA}.bookings
-                 SET stage = $1,
-                     updated_at = NOW()
-                 WHERE company_id = $2
-                 AND id = $3`,
-                [
-                    currentStage,
-                    company_id,
-                    booking_id
-                ]
-            );
+if (earlyPaymentStages.includes(booking.stage)) {
 
-            // 19. Insert booking event
+    if (isFullyPaid) {
 
-            await client.query(
-                `INSERT INTO ${DB_SCHEMA}.booking_events (
-                    company_id,
-                    booking_id,
-                    from_stage,
-                    to_stage,
-                    by_user,
-                    note
-                 )
-                 VALUES ($1, $2, $3, $4, $5, $6)`,
-                [
-                    company_id,
-                    booking_id,
-                    booking.stage,
-                    currentStage,
-                    userId,
-                    "Full cash payment received"
-                ]
-            );
-        }
+        currentStage = "payment_completed";
+
+    } else if (isBookingPaid) {
+
+        currentStage = "booking_paid";
+    }
+}
+
+// Preserve allocation and handover stages
+// when receiving additional payments.
+
+if (isFullyPaid && totalPaid < totalAmount) {
+
+    eventNote = "Full cash payment received";
+
+} else if (
+    isBookingPaid &&
+    totalPaid < bookingAmount
+) {
+
+    eventNote = "Booking amount received";
+
+} else {
+
+    eventNote = "Partial cash payment received";
+}
+
+// Update booking
+
+await client.query(
+    `UPDATE ${DB_SCHEMA}.bookings
+     SET stage = $1,
+         updated_at = NOW()
+     WHERE company_id = $2
+     AND id = $3`,
+    [
+        currentStage,
+        company_id,
+        booking_id
+    ]
+);
+
+// 19. Record booking payment event
+
+await client.query(
+    `INSERT INTO ${DB_SCHEMA}.booking_events (
+        company_id,
+        booking_id,
+        from_stage,
+        to_stage,
+        by_user,
+        note
+     )
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [
+        company_id,
+        booking_id,
+        booking.stage,
+        currentStage,
+        userId,
+        `${eventNote}. Amount: ${toAmount(amountPaise)}`
+    ]
+);
+
+// Calculate progress
+
+let progressPercentage = 25;
+
+if (isBookingPaid) {
+    progressPercentage = 50;
+}
+
+if (
+    ["allocated", "approved"].includes(
+        booking.allocation_status
+    )
+) {
+    progressPercentage = 75;
+}
+
+const canAllocateVehicle =
+    isBookingPaid &&
+    ["pending", "released"].includes(
+        booking.allocation_status
+    ) &&
+    ["not_applicable", "approved"].includes(
+        booking.exchange_status
+    );
 
         // 20. Commit transaction
 
         await client.query("COMMIT");
 
-        return res.status(201).json({
-            success: true,
-            message: "Payment recorded successfully",
+        
+return res.status(201).json({
+    success: true,
 
-            data: {
-                receipt,
+    message: "Payment recorded successfully",
 
-                payment: {
-                    total_amount: toAmount(totalAmount),
+    data: {
+        receipt,
 
-                    total_paid: toAmount(updatedPaid),
+        payment: {
 
-                    remaining_amount:
-                        toAmount(updatedRemaining),
+            total_amount:
+                toAmount(totalAmount),
 
-                    payment_completed:
-                        updatedRemaining === 0
-                },
+            booking_amount:
+                toAmount(bookingAmount),
 
-                progress: {
-                    current_stage: currentStage,
+            total_paid:
+                toAmount(updatedPaid),
 
-                    progress_percentage:
-                        progressPercentage,
+            pending_amount:
+                toAmount(pendingAmount),
 
-                    can_allocate_vehicle:
-                        updatedRemaining === 0
-                }
-            }
-        });
+            remaining_amount:
+                toAmount(updatedRemaining),
+
+            booking_paid:
+                isBookingPaid,
+
+            payment_completed:
+                isFullyPaid
+        },
+
+        progress: {
+
+            current_stage:
+                currentStage,
+
+            progress_percentage:
+                progressPercentage,
+
+            allocation_status:
+                booking.allocation_status,
+
+            can_allocate_vehicle:
+                canAllocateVehicle
+        }
+    }
+});
+
 
     } catch (error) {
 
@@ -523,12 +658,33 @@ router.get("/customer-payments", async (req, res) => {
                 b.id AS booking_id,
                 b.total AS total_amount,
 
-                COALESCE(p.total_paid, 0)
-                    AS advance_amount,
+b.booking_amount,
 
-                (
-                    b.total - COALESCE(p.total_paid, 0)
-                ) AS remaining_amount
+b.stage,
+
+b.allocation_status,
+
+b.payment_due_at,
+
+COALESCE(p.total_paid, 0)
+    AS advance_amount,
+
+COALESCE(p.total_paid, 0)
+    AS total_paid,
+
+GREATEST(
+    b.total - COALESCE(p.total_paid, 0),
+    0
+) AS remaining_amount,
+
+(
+    COALESCE(p.total_paid, 0) >= b.booking_amount
+    AND COALESCE(p.total_paid, 0) > 0
+) AS booking_paid,
+
+(
+    COALESCE(p.total_paid, 0) >= b.total
+) AS payment_completed
 
             FROM ${DB_SCHEMA}.bookings b
 
