@@ -238,6 +238,8 @@ import brokersRoutes from "./api/brokers.routes.js";
 
 import exchangeBikesRoutes from "./api/exchangeBikes.routes.js";
 
+import vehicleGatePassesRoutes from "./api/vehicleGatePasses.routes.js";
+
 import itTeamRoutes from "./api/itTeam.routes.js";
 
 import invitesRoutes
@@ -769,6 +771,12 @@ app.use(
     "/api/exchange-bikes",
     requireSessionAndCompany(),
     exchangeBikesRoutes
+);
+
+app.use(
+    "/api/vehicle-gate-passes",
+    requireSessionAndCompany(),
+    vehicleGatePassesRoutes
 );
 
 app.use("/api/v1/proforma", ...requireSessionAndCompany(), proformaRoutes);

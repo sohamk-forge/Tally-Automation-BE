@@ -805,9 +805,13 @@ const bookingDetailsQuery = `
         c.address,
         vm.name AS vehicle_model,
         fs.bank_name AS scheme_bank_name,
-        fs.scheme_name
+        fs.scheme_name,
+        NULLIF(TRIM(CONCAT_WS(' ', eu.first_name, eu.last_name)), '') AS executive_name
 
     FROM ${DB_SCHEMA}.bookings b
+
+    LEFT JOIN ${DB_SCHEMA}.users eu
+        ON eu.id = b.executive_user_id
 
     LEFT JOIN ${DB_SCHEMA}.customers c
         ON c.id = b.customer_id
@@ -1047,6 +1051,876 @@ router.get("/exchange-pending", async (req, res) => {
             success: false,
             message: "Failed to fetch pending exchanges"
         });
+    }
+});
+
+// ========================================
+// Owner direct request
+// ========================================
+
+// Shared auth steps: returns { userId } or sends the response and returns null
+const authForCompany = async (req, res, companyId) => {
+    const userId = await resolveUserId(req);
+
+    if (!userId) {
+        res.status(401).json({
+            success: false,
+            message: "Unauthenticated user"
+        });
+        return null;
+    }
+
+    if (!(await assertCompanyAccess(req, res, companyId))) {
+        return null;
+    }
+
+    return { userId };
+};
+
+// ========================================
+// POST /api/bookings/:booking_id/owner-request
+// Salesman asks the owner to release the bike directly
+// ========================================
+
+router.post("/:booking_id/owner-request", async (req, res) => {
+
+    let client;
+
+    try {
+
+        const bookingId = Number(req.params.booking_id);
+        const { company_id, reason } = req.body || {};
+
+        if (!isValidId(bookingId) || !isValidId(company_id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid booking_id and company_id are required"
+            });
+        }
+
+        if (typeof reason !== "string" || !reason.trim()) {
+            return res.status(400).json({
+                success: false,
+                message: "A reason for the request is required"
+            });
+        }
+
+        const auth = await authForCompany(req, res, company_id);
+        if (!auth) return;
+        const { userId } = auth;
+
+        client = await pool.connect();
+        await client.query("BEGIN");
+
+        const found = await client.query(`
+            SELECT *
+            FROM ${DB_SCHEMA}.bookings
+            WHERE id = $1
+            AND company_id = $2
+            FOR UPDATE
+        `, [bookingId, company_id]);
+
+        if (!found.rowCount) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({
+                success: false,
+                message: "Booking not found"
+            });
+        }
+
+        const booking = found.rows[0];
+
+        // Only the executive who owns the booking can ask
+        if (booking.executive_user_id !== userId) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+                success: false,
+                message: "Only the booking's executive can request owner approval"
+            });
+        }
+
+        if (booking.stage === "delivered") {
+            await client.query("ROLLBACK");
+            return res.status(409).json({
+                success: false,
+                message: "Booking is already delivered"
+            });
+        }
+
+        if (!["none", "rejected"].includes(booking.owner_request_status)) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({
+                success: false,
+                message: `Owner request is already ${booking.owner_request_status}`
+            });
+        }
+
+        const updated = await client.query(`
+            UPDATE ${DB_SCHEMA}.bookings
+
+            SET owner_request_status = 'pending',
+                owner_request_reason = $1,
+                owner_requested_by = $2,
+                owner_requested_at = NOW(),
+                owner_reviewed_by = NULL,
+                owner_reviewed_at = NULL,
+                owner_remarks = NULL,
+                owner_request_count = owner_request_count + 1,
+                updated_at = NOW()
+
+            WHERE id = $3
+            AND company_id = $4
+
+            RETURNING *
+        `, [reason.trim(), userId, bookingId, company_id]);
+
+        await client.query(`
+            INSERT INTO ${DB_SCHEMA}.booking_events (
+                company_id, booking_id, from_stage, to_stage, by_user, note
+            )
+            VALUES ($1, $2, $3, $3, $4, $5)
+        `, [
+            company_id,
+            bookingId,
+            booking.stage,
+            userId,
+            JSON.stringify({
+                action: "owner_request",
+                previous_status: booking.owner_request_status,
+                new_status: "pending",
+                reason: reason.trim()
+            })
+        ]);
+
+        await client.query("COMMIT");
+
+        return res.status(200).json({
+            success: true,
+            message: "Owner request sent successfully",
+            data: updated.rows[0]
+        });
+
+    } catch (error) {
+
+        if (client) {
+            await client.query("ROLLBACK").catch(console.error);
+        }
+
+        console.error("Owner request error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to send owner request"
+        });
+
+    } finally {
+
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+// ========================================
+// GET /api/bookings/owner-requests
+// ?company_id=1                 owner: pending requests (or ?status=)
+// ?company_id=1&mine=true       salesman: own requests, any status
+// ========================================
+
+router.get("/owner-requests", async (req, res) => {
+
+    try {
+
+        const companyId = Number(req.query.company_id);
+        const mine = req.query.mine === "true";
+        const status = req.query.status || "pending";
+
+        if (!isValidId(companyId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid company_id is required"
+            });
+        }
+
+        if (!["pending", "approved", "rejected"].includes(status)) {
+            return res.status(400).json({
+                success: false,
+                message: "status must be pending, approved or rejected"
+            });
+        }
+
+        const auth = await authForCompany(req, res, companyId);
+        if (!auth) return;
+        const { userId } = auth;
+
+        const params = [companyId, userId];
+
+        const filter = mine
+            ? `AND b.executive_user_id = $2
+               AND b.owner_request_status <> 'none'`
+            : `AND b.owner_request_status = $3
+               AND EXISTS (
+                    SELECT 1
+                    FROM ${DB_SCHEMA}.member_roles mr
+                    JOIN ${DB_SCHEMA}.roles r
+                        ON r.id = mr.role_id
+                        AND r.company_id = mr.company_id
+                    WHERE mr.user_id = $2
+                    AND mr.company_id = b.company_id
+                    AND mr.revoked_at IS NULL
+                    AND r.is_active = true
+                    AND r.key = 'owner'
+                    AND (
+                        mr.branch_id IS NULL
+                        OR mr.branch_id = b.branch_id
+                    )
+               )`;
+
+        if (!mine) {
+            params.push(status);
+        }
+
+        const result = await pool.query(`
+            SELECT
+                b.id AS booking_id,
+                b.company_id,
+                b.branch_id,
+                b.customer_id,
+                c.name AS customer_name,
+                c.mobile AS customer_mobile,
+                vm.name AS vehicle_model,
+                b.colour,
+                b.payment_type,
+                b.total,
+                b.booking_amount,
+                b.stage,
+                b.executive_user_id,
+                b.owner_request_status,
+                b.owner_request_reason,
+                b.owner_requested_at,
+                b.owner_reviewed_at,
+                b.owner_remarks,
+                b.owner_request_count
+
+            FROM ${DB_SCHEMA}.bookings b
+
+            LEFT JOIN ${DB_SCHEMA}.customers c
+                ON c.id = b.customer_id
+                AND c.company_id = b.company_id
+
+            LEFT JOIN ${DB_SCHEMA}.vehicle_models vm
+                ON vm.id = b.model_id
+                AND vm.company_id = b.company_id
+
+            WHERE b.company_id = $1
+            ${filter}
+
+            ORDER BY b.owner_requested_at DESC NULLS LAST, b.id DESC
+        `, params);
+
+        return res.status(200).json({
+            success: true,
+            message: "Owner requests fetched successfully",
+            total: result.rowCount,
+            data: result.rows
+        });
+
+    } catch (error) {
+
+        console.error("Owner requests list error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch owner requests"
+        });
+    }
+});
+
+// ========================================
+// PATCH /api/bookings/:booking_id/owner-approval
+// Owner approves or rejects. An approved booking then waits for the manager
+// to allocate a bike (see allocation-pending and allocate below).
+// ========================================
+
+router.patch("/:booking_id/owner-approval", async (req, res) => {
+
+    let client;
+
+    try {
+
+        const bookingId = Number(req.params.booking_id);
+        const { company_id, status, remarks } = req.body || {};
+
+        if (!isValidId(bookingId) || !isValidId(company_id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid booking_id and company_id are required"
+            });
+        }
+
+        if (!["approved", "rejected"].includes(status)) {
+            return res.status(400).json({
+                success: false,
+                message: "status must be approved or rejected"
+            });
+        }
+
+        if (
+            status === "rejected" &&
+            (typeof remarks !== "string" || !remarks.trim())
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Rejection remarks are required"
+            });
+        }
+
+        const auth = await authForCompany(req, res, company_id);
+        if (!auth) return;
+        const { userId } = auth;
+
+        client = await pool.connect();
+        await client.query("BEGIN");
+
+        const found = await client.query(`
+            SELECT *
+            FROM ${DB_SCHEMA}.bookings
+            WHERE id = $1
+            AND company_id = $2
+            FOR UPDATE
+        `, [bookingId, company_id]);
+
+        if (!found.rowCount) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({
+                success: false,
+                message: "Booking not found"
+            });
+        }
+
+        const booking = found.rows[0];
+
+        if (!(await hasExchangeRole(
+            client, userId, company_id, booking.branch_id, ["owner"]
+        ))) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+                success: false,
+                message: "Owner access required"
+            });
+        }
+
+        if (booking.owner_request_status !== "pending") {
+            await client.query("ROLLBACK");
+            return res.status(409).json({
+                success: false,
+                message: "Only pending owner requests can be reviewed"
+            });
+        }
+
+        const updated = await client.query(`
+            UPDATE ${DB_SCHEMA}.bookings
+
+            SET owner_request_status = $1,
+                owner_reviewed_by = $2,
+                owner_reviewed_at = NOW(),
+                owner_remarks = $3,
+                updated_at = NOW()
+
+            WHERE id = $4
+            AND company_id = $5
+
+            RETURNING *
+        `, [
+            status,
+            userId,
+            remarks?.trim() || null,
+            bookingId,
+            company_id
+        ]);
+
+        await client.query(`
+            INSERT INTO ${DB_SCHEMA}.booking_events (
+                company_id, booking_id, from_stage, to_stage, by_user, note
+            )
+            VALUES ($1, $2, $3, $3, $4, $5)
+        `, [
+            company_id,
+            bookingId,
+            booking.stage,
+            userId,
+            JSON.stringify({
+                action: "owner_review",
+                previous_status: booking.owner_request_status,
+                new_status: status,
+                remarks: remarks?.trim() || null
+            })
+        ]);
+
+        await client.query("COMMIT");
+
+        return res.status(200).json({
+            success: true,
+            message: `Owner request ${status} successfully`,
+            data: updated.rows[0]
+        });
+
+    } catch (error) {
+
+        if (client) {
+            await client.query("ROLLBACK").catch(console.error);
+        }
+
+        console.error("Owner approval error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to review owner request"
+        });
+
+    } finally {
+
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+// ========================================
+// Allocation and delivery (owner-approved bookings)
+// Flow: owner approves -> manager allocates -> accountant issues the
+// gate pass -> delivery is completed.
+// ========================================
+
+const ALLOCATE_ROLES = ["manager", "admin"];
+const DELIVER_ROLES = ["accountant", "admin"];
+
+const cleanText = (v) =>
+    typeof v === "string" && v.trim() ? v.trim() : null;
+
+// ========================================
+// GET /api/bookings/allocation-pending
+// Owner-approved bookings waiting for the manager to allocate a bike
+// ========================================
+
+router.get("/allocation-pending", async (req, res) => {
+
+    try {
+
+        const companyId = Number(req.query.company_id);
+
+        if (!isValidId(companyId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid company_id is required"
+            });
+        }
+
+        const auth = await authForCompany(req, res, companyId);
+        if (!auth) return;
+
+        const result = await pool.query(`
+            SELECT
+                b.id AS booking_id,
+                b.company_id,
+                b.branch_id,
+                b.customer_id,
+                c.name AS customer_name,
+                c.mobile AS customer_mobile,
+                vm.name AS vehicle_model,
+                b.colour,
+                b.payment_type,
+                b.total,
+                b.stage,
+                b.owner_request_reason,
+                b.owner_remarks,
+                b.owner_reviewed_at
+
+            FROM ${DB_SCHEMA}.bookings b
+
+            LEFT JOIN ${DB_SCHEMA}.customers c
+                ON c.id = b.customer_id
+                AND c.company_id = b.company_id
+
+            LEFT JOIN ${DB_SCHEMA}.vehicle_models vm
+                ON vm.id = b.model_id
+                AND vm.company_id = b.company_id
+
+            WHERE b.company_id = $1
+            AND b.owner_request_status = 'approved'
+            AND b.allocated_at IS NULL
+            AND b.stage <> 'delivered'
+
+            AND EXISTS (
+                SELECT 1
+                FROM ${DB_SCHEMA}.member_roles mr
+
+                JOIN ${DB_SCHEMA}.roles r
+                    ON r.id = mr.role_id
+                    AND r.company_id = mr.company_id
+
+                WHERE mr.user_id = $2
+                AND mr.company_id = b.company_id
+                AND mr.revoked_at IS NULL
+                AND r.is_active = true
+                AND r.key = ANY($3::text[])
+
+                AND (
+                    mr.branch_id IS NULL
+                    OR mr.branch_id = b.branch_id
+                )
+            )
+
+            ORDER BY b.owner_reviewed_at ASC NULLS LAST, b.id ASC
+        `, [companyId, auth.userId, ALLOCATE_ROLES]);
+
+        return res.status(200).json({
+            success: true,
+            message: "Bookings awaiting allocation fetched successfully",
+            total: result.rowCount,
+            data: result.rows
+        });
+
+    } catch (error) {
+
+        console.error("Allocation pending error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch bookings awaiting allocation"
+        });
+    }
+});
+
+// ========================================
+// PATCH /api/bookings/:booking_id/allocate
+// Manager allocates the bike. The owner already approved, so the queue and
+// payment checks do not apply. Creates the pending gate pass.
+// ========================================
+
+router.patch("/:booking_id/allocate", async (req, res) => {
+
+    let client;
+
+    try {
+
+        const bookingId = Number(req.params.booking_id);
+        const body = req.body || {};
+        const company_id = Number(body.company_id);
+        const chassisNo = cleanText(body.chassis_no);
+        const keyNo = cleanText(body.key_no);
+        const batchNo = cleanText(body.batch_no);
+
+        if (!isValidId(bookingId) || !isValidId(company_id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid booking_id and company_id are required"
+            });
+        }
+
+        if (!chassisNo || !keyNo || !batchNo) {
+            return res.status(400).json({
+                success: false,
+                message: "chassis_no, key_no and batch_no are required"
+            });
+        }
+
+        const auth = await authForCompany(req, res, company_id);
+        if (!auth) return;
+        const { userId } = auth;
+
+        client = await pool.connect();
+        await client.query("BEGIN");
+
+        const found = await client.query(`
+            SELECT *
+            FROM ${DB_SCHEMA}.bookings
+            WHERE id = $1
+            AND company_id = $2
+            FOR UPDATE
+        `, [bookingId, company_id]);
+
+        if (!found.rowCount) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({
+                success: false,
+                message: "Booking not found"
+            });
+        }
+
+        const booking = found.rows[0];
+
+        if (!(await hasExchangeRole(
+            client, userId, company_id, booking.branch_id, ALLOCATE_ROLES
+        ))) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+                success: false,
+                message: "Manager or admin access required"
+            });
+        }
+
+        if (booking.owner_request_status !== "approved") {
+            await client.query("ROLLBACK");
+            return res.status(409).json({
+                success: false,
+                message: "Only owner-approved bookings can be allocated here"
+            });
+        }
+
+        if (booking.allocated_at || booking.stage === "delivered") {
+            await client.query("ROLLBACK");
+            return res.status(409).json({
+                success: false,
+                message: "Booking is already allocated"
+            });
+        }
+
+        const dup = await client.query(`
+            SELECT 1
+            FROM ${DB_SCHEMA}.bookings
+            WHERE company_id = $1
+            AND chassis_no = $2
+            AND id <> $3
+            LIMIT 1
+        `, [company_id, chassisNo, bookingId]);
+
+        if (dup.rowCount) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({
+                success: false,
+                message: "Chassis number is already allocated"
+            });
+        }
+
+        const updated = await client.query(`
+            UPDATE ${DB_SCHEMA}.bookings
+
+            SET chassis_no = $1,
+                key_no = $2,
+                batch_no = $3,
+                stage = 'allocated',
+                allocated_at = NOW(),
+                allocated_by = $4,
+                updated_at = NOW()
+
+            WHERE id = $5
+            AND company_id = $6
+
+            RETURNING *
+        `, [chassisNo, keyNo, batchNo, userId, bookingId, company_id]);
+
+        // The accountant can now issue the gate pass
+        const gp = await client.query(`
+            INSERT INTO ${DB_SCHEMA}.vehicle_gate_passes (
+                company_id, branch_id, booking_id, customer_id,
+                status, source, created_by
+            )
+            VALUES ($1, $2, $3, $4, 'pending', 'allocation', $5)
+
+            ON CONFLICT (company_id, booking_id) DO NOTHING
+
+            RETURNING id
+        `, [
+            company_id,
+            booking.branch_id,
+            bookingId,
+            booking.customer_id,
+            userId
+        ]);
+
+        await client.query(`
+            INSERT INTO ${DB_SCHEMA}.booking_events (
+                company_id, booking_id, from_stage, to_stage, by_user, note
+            )
+            VALUES ($1, $2, $3, 'allocated', $4, $5)
+        `, [
+            company_id,
+            bookingId,
+            booking.stage,
+            userId,
+            JSON.stringify({
+                action: "bike_allocated",
+                chassis_no: chassisNo,
+                key_no: keyNo,
+                batch_no: batchNo,
+                gate_pass_id: gp.rows[0]?.id ?? null
+            })
+        ]);
+
+        await client.query("COMMIT");
+
+        return res.status(200).json({
+            success: true,
+            message: "Bike allocated successfully",
+            data: {
+                ...updated.rows[0],
+                gate_pass_id: gp.rows[0]?.id ?? null
+            }
+        });
+
+    } catch (error) {
+
+        if (client) {
+            await client.query("ROLLBACK").catch(console.error);
+        }
+
+        if (error.code === "23505") {
+            return res.status(409).json({
+                success: false,
+                message: "Chassis number is already allocated"
+            });
+        }
+
+        console.error("Allocate booking error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to allocate bike"
+        });
+
+    } finally {
+
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+// ========================================
+// PATCH /api/bookings/:booking_id/deliver
+// Accountant completes delivery once the gate pass is issued
+// ========================================
+
+router.patch("/:booking_id/deliver", async (req, res) => {
+
+    let client;
+
+    try {
+
+        const bookingId = Number(req.params.booking_id);
+        const company_id = Number((req.body || {}).company_id);
+
+        if (!isValidId(bookingId) || !isValidId(company_id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid booking_id and company_id are required"
+            });
+        }
+
+        const auth = await authForCompany(req, res, company_id);
+        if (!auth) return;
+        const { userId } = auth;
+
+        client = await pool.connect();
+        await client.query("BEGIN");
+
+        const found = await client.query(`
+            SELECT *
+            FROM ${DB_SCHEMA}.bookings
+            WHERE id = $1
+            AND company_id = $2
+            FOR UPDATE
+        `, [bookingId, company_id]);
+
+        if (!found.rowCount) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({
+                success: false,
+                message: "Booking not found"
+            });
+        }
+
+        const booking = found.rows[0];
+
+        if (!(await hasExchangeRole(
+            client, userId, company_id, booking.branch_id, DELIVER_ROLES
+        ))) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+                success: false,
+                message: "Accountant access required to complete delivery"
+            });
+        }
+
+        if (booking.stage === "delivered") {
+            await client.query("ROLLBACK");
+            return res.status(409).json({
+                success: false,
+                message: "Booking is already delivered"
+            });
+        }
+
+        if (booking.stage !== "allocated") {
+            await client.query("ROLLBACK");
+            return res.status(409).json({
+                success: false,
+                message: "Only an allocated booking can be delivered"
+            });
+        }
+
+        const pass = await client.query(`
+            SELECT status
+            FROM ${DB_SCHEMA}.vehicle_gate_passes
+            WHERE company_id = $1
+            AND booking_id = $2
+        `, [company_id, bookingId]);
+
+        if (pass.rows[0]?.status !== "issued") {
+            await client.query("ROLLBACK");
+            return res.status(409).json({
+                success: false,
+                message: "Issue the gate pass before completing delivery"
+            });
+        }
+
+        const updated = await client.query(`
+            UPDATE ${DB_SCHEMA}.bookings
+
+            SET stage = 'delivered',
+                delivered_at = NOW(),
+                delivered_by = $1,
+                updated_at = NOW()
+
+            WHERE id = $2
+            AND company_id = $3
+
+            RETURNING *
+        `, [userId, bookingId, company_id]);
+
+        await client.query(`
+            INSERT INTO ${DB_SCHEMA}.booking_events (
+                company_id, booking_id, from_stage, to_stage, by_user, note
+            )
+            VALUES ($1, $2, 'allocated', 'delivered', $3, $4)
+        `, [company_id, bookingId, userId, "Delivery completed"]);
+
+        await client.query("COMMIT");
+
+        return res.status(200).json({
+            success: true,
+            message: "Delivery completed",
+            data: updated.rows[0]
+        });
+
+    } catch (error) {
+
+        if (client) {
+            await client.query("ROLLBACK").catch(console.error);
+        }
+
+        console.error("Deliver booking error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to complete delivery"
+        });
+
+    } finally {
+
+        if (client) {
+            client.release();
+        }
     }
 });
 
