@@ -20,7 +20,8 @@ router.post("/onboarding", async (req, res) => {
       mobile,
       dob,
       gender,
-      address
+      address,
+      aadhaar_last_four
     } = req.body || {};
 
     // 1. Validate company ID and branch ID
@@ -66,6 +67,20 @@ router.post("/onboarding", async (req, res) => {
         message: "Gender and address must be strings"
       });
     }
+
+    // Validate Aadhaar last four digits
+if (
+  aadhaar_last_four != null &&
+  (
+    typeof aadhaar_last_four !== "string" ||
+    !/^[0-9]{4}$/.test(aadhaar_last_four)
+  )
+) {
+  return res.status(400).json({
+    success: false,
+    message: "Aadhaar last four must contain exactly 4 digits"
+  });
+}
 
    // Date of birth is mandatory
 if (!dob) {
@@ -201,11 +216,12 @@ if (
           dob,
           gender,
           address,
-          created_by
+          created_by,
+          aadhaar_last_four
         )
        VALUES (
          $1, $2, $3, $4, $5,
-         $6, $7, $8, $9
+         $6, $7, $8, $9, $10
        )
        RETURNING *`,
       [
@@ -217,7 +233,8 @@ if (
         dob || null,
         gender?.trim() || null,
         address?.trim() || null,
-        userId
+        userId,
+        aadhaar_last_four ?? null
       ]
     );
 
