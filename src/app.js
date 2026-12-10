@@ -63,6 +63,8 @@ import "./workers/pushAlterStockItem.worker.js";
 
 import "./workers/stockAlert.worker.js";
 
+import "./workers/allocationExpiry.worker.js";
+
 import "./workers/bulkStockItem.worker.js";
 
 import "./workers/bulkSales.worker.js";
