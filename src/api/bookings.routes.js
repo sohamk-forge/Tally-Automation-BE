@@ -4171,6 +4171,583 @@ router.patch("/:booking_id/deliver", async (req, res) => {
     }
 });
 
+
+
+// ========================================
+// GET /api/bookings/monthly-delivery-tracker
+// ========================================
+
+router.get("/monthly-delivery-tracker", async (req, res) => {
+
+    try {
+
+        // 1. Extract query parameters
+
+        const company_id = Number(req.query.company_id);
+        const month = Number(req.query.month);
+        const year = Number(req.query.year);
+
+        const branch_id = req.query.branch_id !== undefined
+            ? Number(req.query.branch_id)
+            : null;
+
+        const executive_user_id =
+            req.query.executive_user_id !== undefined
+                ? Number(req.query.executive_user_id)
+                : null;
+
+        // 2. Validate parameters
+
+        if (!isValidId(company_id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid company_id is required"
+            });
+        }
+
+        if (
+            !Number.isInteger(month) ||
+            month < 1 ||
+            month > 12
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Month must be between 1 and 12"
+            });
+        }
+
+        if (
+            !Number.isInteger(year) ||
+            year < 2000 ||
+            year > 2100
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid year is required"
+            });
+        }
+
+        if (
+            branch_id !== null &&
+            !isValidId(branch_id)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid branch_id"
+            });
+        }
+
+        if (
+            executive_user_id !== null &&
+            !isValidId(executive_user_id)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid executive_user_id"
+            });
+        }
+
+        // 3. Authenticate user
+
+        const userId = await resolveUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Unauthenticated user"
+            });
+        }
+
+        // 4. Validate company access
+
+        if (!(await assertCompanyAccess(
+            req,
+            res,
+            company_id
+        ))) {
+            return;
+        }
+
+        // 5. Calculate month boundaries in IST
+
+        const startDate =
+            `${year}-${String(month).padStart(2, "0")}-01`;
+
+        const nextMonth = month === 12
+            ? 1
+            : month + 1;
+
+        const nextYear = month === 12
+            ? year + 1
+            : year;
+
+        const endDate =
+            `${nextYear}-${String(nextMonth).padStart(2, "0")}-01`;
+
+        const startAt =
+            `${startDate}T00:00:00+05:30`;
+
+        const endAt =
+            `${endDate}T00:00:00+05:30`;
+
+        // 6. Prepare company and optional filters
+
+        const params = [
+            company_id,
+            startAt,
+            endAt
+        ];
+
+        const conditions = [
+            "b.company_id = $1"
+        ];
+
+        if (branch_id !== null) {
+
+            params.push(branch_id);
+
+            conditions.push(
+                `b.branch_id = $${params.length}`
+            );
+        }
+
+        if (executive_user_id !== null) {
+
+            params.push(executive_user_id);
+
+            conditions.push(
+                `b.executive_user_id = $${params.length}`
+            );
+        }
+
+        const whereClause =
+            conditions.join(" AND ");
+
+        // 7. Common monthly tracking dataset
+
+        const trackerQuery = `
+            WITH tracker AS (
+
+                SELECT
+
+                    b.id AS booking_id,
+                    b.company_id,
+                    b.branch_id,
+                    b.customer_id,
+                    b.model_id,
+                    b.executive_user_id,
+
+                    c.name AS customer_name,
+                    c.mobile,
+
+                    vm.name AS vehicle_model,
+
+                    NULLIF(
+                        TRIM(
+                            CONCAT_WS(
+                                ' ',
+                                eu.first_name,
+                                eu.last_name
+                            )
+                        ),
+                        ''
+                    ) AS executive_name,
+
+                    b.colour,
+                    b.payment_type,
+                    b.total,
+                    b.stage,
+                    b.allocation_status,
+
+                    b.chassis_no,
+                    b.key_no,
+                    b.batch_no,
+
+                    b.created_at,
+                    b.allocated_at,
+                    b.handover_scheduled_at,
+                    b.allocation_approved_at,
+                    b.delivered_at,
+                    b.delivered_by,
+
+                    (
+                        b.created_at >= $2::timestamptz
+                        AND b.created_at < $3::timestamptz
+                    ) AS booked_this_month,
+
+                    (
+                        b.stage = 'delivered'
+                        AND b.delivered_at >= $2::timestamptz
+                        AND b.delivered_at < $3::timestamptz
+                    ) IS TRUE AS delivered_this_month,
+
+                    (
+                        b.delivered_at IS NULL
+                        AND b.stage <> 'delivered'
+                        AND b.handover_scheduled_at >= $2::timestamptz
+                        AND b.handover_scheduled_at < $3::timestamptz
+                        AND b.allocation_status IN (
+                            'allocated',
+                            'approved'
+                        )
+                    ) IS TRUE AS scheduled_this_month
+
+                FROM ${DB_SCHEMA}.bookings b
+
+                LEFT JOIN ${DB_SCHEMA}.customers c
+                    ON c.id = b.customer_id
+                    AND c.company_id = b.company_id
+
+                LEFT JOIN ${DB_SCHEMA}.vehicle_models vm
+                    ON vm.id = b.model_id
+                    AND vm.company_id = b.company_id
+
+                LEFT JOIN ${DB_SCHEMA}.users eu
+                    ON eu.id = b.executive_user_id
+
+                WHERE ${whereClause}
+            ),
+
+            monthly AS (
+
+                SELECT *
+                FROM tracker
+
+                WHERE booked_this_month
+                   OR delivered_this_month
+                   OR scheduled_this_month
+            )
+        `;
+
+        // 8. Common summary calculations
+
+        const summaryColumns = `
+
+            COUNT(*) FILTER (
+                WHERE booked_this_month
+            )::int AS total_bookings,
+
+            COUNT(*) FILTER (
+                WHERE delivered_this_month
+            )::int AS total_delivered,
+
+            COUNT(*) FILTER (
+                WHERE booked_this_month
+                AND delivered_this_month
+            )::int AS monthly_bookings_delivered,
+
+            COUNT(*) FILTER (
+                WHERE booked_this_month
+                AND delivered_at IS NULL
+                AND stage <> 'delivered'
+            )::int AS pending_deliveries,
+
+            COUNT(*) FILTER (
+                WHERE scheduled_this_month
+            )::int AS scheduled_handovers,
+
+            COUNT(*) FILTER (
+                WHERE scheduled_this_month
+                AND handover_scheduled_at >= NOW()
+            )::int AS upcoming_handovers,
+
+            COUNT(*) FILTER (
+                WHERE scheduled_this_month
+                AND handover_scheduled_at < NOW()
+            )::int AS overdue_handovers,
+
+            COUNT(*) FILTER (
+                WHERE booked_this_month
+                AND payment_type = 'cash'
+            )::int AS cash_bookings,
+
+            COUNT(*) FILTER (
+                WHERE booked_this_month
+                AND payment_type = 'finance'
+            )::int AS finance_bookings,
+
+            COUNT(*) FILTER (
+                WHERE delivered_this_month
+                AND payment_type = 'cash'
+            )::int AS cash_deliveries,
+
+            COUNT(*) FILTER (
+                WHERE delivered_this_month
+                AND payment_type = 'finance'
+            )::int AS finance_deliveries,
+
+            COUNT(*) FILTER (
+                WHERE booked_this_month
+                AND allocation_status = 'expired'
+            )::int AS expired_allocations,
+
+            COUNT(*) FILTER (
+                WHERE booked_this_month
+                AND allocation_status = 'released'
+            )::int AS released_allocations,
+
+            COALESCE(
+                SUM(total) FILTER (
+                    WHERE booked_this_month
+                ),
+                0
+            )::numeric(20, 2) AS total_booking_value,
+
+            COALESCE(
+                SUM(total) FILTER (
+                    WHERE delivered_this_month
+                ),
+                0
+            )::numeric(20, 2) AS total_delivery_value
+        `;
+
+        // 9. Fetch all tracker data in one query
+
+        const result = await pool.query(`
+
+            ${trackerQuery}
+
+            SELECT
+
+                (
+                    SELECT ROW_TO_JSON(s)
+                    FROM (
+                        SELECT ${summaryColumns}
+                        FROM monthly
+                    ) s
+                ) AS summary,
+
+                (
+                    SELECT COALESCE(
+                        JSON_AGG(x ORDER BY x.branch_id),
+                        '[]'::json
+                    )
+
+                    FROM (
+
+                        SELECT
+                            branch_id,
+                            ${summaryColumns}
+
+                        FROM monthly
+
+                        GROUP BY branch_id
+
+                    ) x
+                ) AS branch_wise,
+
+                (
+                    SELECT COALESCE(
+                        JSON_AGG(
+                            x ORDER BY x.executive_user_id
+                        ),
+                        '[]'::json
+                    )
+
+                    FROM (
+
+                        SELECT
+                            executive_user_id,
+                            executive_name,
+                            ${summaryColumns}
+
+                        FROM monthly
+
+                        GROUP BY
+                            executive_user_id,
+                            executive_name
+
+                    ) x
+                ) AS executive_wise,
+
+                (
+                    SELECT COALESCE(
+                        JSON_AGG(
+                            x ORDER BY x.delivery_date
+                        ),
+                        '[]'::json
+                    )
+
+                    FROM (
+
+                        SELECT
+
+                            TO_CHAR(
+                                delivered_at
+                                    AT TIME ZONE 'Asia/Kolkata',
+                                'YYYY-MM-DD'
+                            ) AS delivery_date,
+
+                            COUNT(*)::int AS total_delivered,
+
+                            COUNT(*) FILTER (
+                                WHERE payment_type = 'cash'
+                            )::int AS cash_deliveries,
+
+                            COUNT(*) FILTER (
+                                WHERE payment_type = 'finance'
+                            )::int AS finance_deliveries,
+
+                            SUM(total)::numeric(20, 2)
+                                AS delivery_value
+
+                        FROM monthly
+
+                        WHERE delivered_this_month
+
+                        GROUP BY 1
+
+                    ) x
+                ) AS daily_deliveries,
+
+                (
+                    SELECT COALESCE(
+                        JSON_AGG(
+                            x ORDER BY x.delivered_at DESC
+                        ),
+                        '[]'::json
+                    )
+
+                    FROM (
+
+                        SELECT
+                            booking_id,
+                            branch_id,
+                            customer_id,
+                            customer_name,
+                            mobile,
+                            model_id,
+                            vehicle_model,
+                            colour,
+                            payment_type,
+                            total,
+                            executive_user_id,
+                            executive_name,
+                            chassis_no,
+                            batch_no,
+                            stage,
+                            delivered_at,
+                            delivered_by
+
+                        FROM monthly
+
+                        WHERE delivered_this_month
+
+                    ) x
+                ) AS delivered_vehicles,
+
+                (
+                    SELECT COALESCE(
+                        JSON_AGG(
+                            x ORDER BY x.handover_scheduled_at
+                        ),
+                        '[]'::json
+                    )
+
+                    FROM (
+
+                        SELECT
+                            booking_id,
+                            branch_id,
+                            customer_id,
+                            customer_name,
+                            mobile,
+                            vehicle_model,
+                            colour,
+                            payment_type,
+                            total,
+                            executive_user_id,
+                            executive_name,
+                            chassis_no,
+                            stage,
+                            allocation_status,
+                            handover_scheduled_at
+
+                        FROM monthly
+
+                        WHERE scheduled_this_month
+
+                    ) x
+                ) AS scheduled_vehicles
+
+        `, params);
+
+        const tracker = result.rows[0];
+
+        const summary = tracker.summary;
+
+        // 10. Calculate monthly booking completion rate
+
+        const deliveryPercentage =
+            summary.total_bookings > 0
+
+                ? Number((
+                    (
+                        summary.monthly_bookings_delivered /
+                        summary.total_bookings
+                    ) * 100
+                ).toFixed(2))
+
+                : 0;
+
+        // 11. Return monthly delivery tracker
+
+        return res.status(200).json({
+
+            success: true,
+
+            message:
+                "Monthly delivery tracker fetched successfully",
+
+            data: {
+
+                company_id,
+
+                filters: {
+                    month,
+                    year,
+                    branch_id,
+                    executive_user_id
+                },
+
+                period: {
+                    start_date: startDate,
+                    end_date_exclusive: endDate,
+                    timezone: "Asia/Kolkata"
+                },
+
+                summary: {
+                    ...summary,
+                    delivery_percentage: deliveryPercentage
+                },
+
+                branch_wise: tracker.branch_wise,
+
+                executive_wise: tracker.executive_wise,
+
+                daily_deliveries: tracker.daily_deliveries,
+
+                delivered_vehicles: tracker.delivered_vehicles,
+
+                scheduled_vehicles: tracker.scheduled_vehicles
+            }
+        });
+
+    } catch (error) {
+
+        console.error(
+            "Monthly Delivery Tracker API error:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch monthly delivery tracker"
+        });
+    }
+});
+
+
 // ========================================
 // GET /api/bookings/:booking_id
 // ========================================
