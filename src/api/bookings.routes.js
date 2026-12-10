@@ -3008,6 +3008,320 @@ router.patch("/:booking_id/allocate", async (req, res) => {
 });
 
 
+
+
+ // ========================================
+ // PATCH /api/bookings/:booking_id/schedule-handover
+ // ========================================
+
+router.patch("/:booking_id/schedule-handover", async (req, res) => {
+
+    let client;
+
+    try {
+
+        // 1. Extract request details
+
+        const bookingId = Number(req.params.booking_id);
+
+        const {
+            company_id,
+            handover_scheduled_at,
+            handover_remarks
+        } = req.body || {};
+
+        const companyId = Number(company_id);
+
+        // 2. Validate IDs
+
+        if (
+            !isValidId(bookingId) ||
+            !isValidId(companyId)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid booking_id and company_id are required"
+            });
+        }
+
+        // 3. Validate handover date
+
+        if (
+            typeof handover_scheduled_at !== "string" ||
+            !handover_scheduled_at.trim()
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Handover scheduled date is required"
+            });
+        }
+
+        const scheduledDate = new Date(handover_scheduled_at);
+
+        if (Number.isNaN(scheduledDate.getTime())) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid handover scheduled date"
+            });
+        }
+
+        if (scheduledDate.getTime() <= Date.now()) {
+            return res.status(400).json({
+                success: false,
+                message: "Handover date must be in the future"
+            });
+        }
+
+        if (
+            handover_remarks != null &&
+            typeof handover_remarks !== "string"
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Handover remarks must be a string"
+            });
+        }
+
+        // Common error helper
+
+        const fail = (status, message) => {
+            const error = new Error(message);
+            error.status = status;
+            throw error;
+        };
+
+        // 4. Authenticate user
+
+        const auth = await authForCompany(
+            req,
+            res,
+            companyId
+        );
+
+        if (!auth) return;
+
+        const { userId } = auth;
+
+        // 5. Start transaction
+
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+        // 6. Fetch and lock booking
+
+        const found = await client.query(`
+            SELECT *
+            FROM ${DB_SCHEMA}.bookings
+            WHERE id = $1
+            AND company_id = $2
+            FOR UPDATE
+        `, [
+            bookingId,
+            companyId
+        ]);
+
+        if (!found.rowCount) {
+            fail(404, "Booking not found");
+        }
+
+        const booking = found.rows[0];
+
+        // 7. Validate manager or admin access
+
+        if (!(await hasExchangeRole(
+            client,
+            userId,
+            companyId,
+            booking.branch_id,
+            ALLOCATE_ROLES
+        ))) {
+            fail(403, "Manager or admin access required");
+        }
+
+        // 8. Validate bike allocation
+
+        if (
+            booking.allocation_status !== "allocated" ||
+            !booking.allocated_at ||
+            !booking.chassis_no
+        ) {
+            fail(
+                409,
+                "Bike must be allocated before scheduling handover"
+            );
+        }
+
+        // 9. Validate delivery status
+
+        if (booking.delivered_at) {
+            fail(409, "Bike is already delivered");
+        }
+
+        // 10. Validate booking stage
+
+        if (![
+            "allocated",
+            "handover_scheduled"
+        ].includes(booking.stage)) {
+            fail(
+                409,
+                "Booking stage is not eligible for handover"
+            );
+        }
+
+        // 11. Validate finance DO
+
+        if (
+            booking.payment_type === "finance" &&
+            (!booking.do_number || !booking.do_received_at)
+        ) {
+            fail(
+                409,
+                "Finance DO confirmation is required before handover"
+            );
+        }
+
+        // 12. Validate overdue cash payment
+
+        if (
+            booking.payment_type === "cash" &&
+            booking.payment_due_at &&
+            new Date(booking.payment_due_at).getTime() <= Date.now()
+        ) {
+
+            const paymentResult = await client.query(`
+                SELECT COALESCE(SUM(amount), 0) AS total_paid
+                FROM ${DB_SCHEMA}.receipts
+                WHERE company_id = $1
+                AND booking_id = $2
+                AND status = 'posted'
+            `, [
+                companyId,
+                bookingId
+            ]);
+
+            const totalPaid = toPaise(
+                paymentResult.rows[0].total_paid
+            );
+
+            const totalAmount = toPaise(booking.total);
+
+            if (totalPaid < totalAmount) {
+                fail(
+                    409,
+                    "Payment deadline expired. Outstanding payment is pending"
+                );
+            }
+        }
+
+        // 13. Update handover details
+
+        const updated = await client.query(`
+            UPDATE ${DB_SCHEMA}.bookings
+
+            SET handover_scheduled_at = $1,
+                handover_scheduled_by = $2,
+                handover_remarks = $3,
+                stage = 'handover_scheduled',
+                updated_at = NOW()
+
+            WHERE id = $4
+            AND company_id = $5
+
+            RETURNING
+                id,
+                company_id,
+                customer_id,
+                branch_id,
+                payment_type,
+                chassis_no,
+                do_number,
+                allocation_status,
+                stage,
+                handover_scheduled_at,
+                handover_scheduled_by,
+                handover_remarks,
+                updated_at
+        `, [
+            scheduledDate.toISOString(),
+            userId,
+            cleanText(handover_remarks) || null,
+            bookingId,
+            companyId
+        ]);
+
+        // 14. Record booking event
+
+        await client.query(`
+            INSERT INTO ${DB_SCHEMA}.booking_events (
+                company_id,
+                booking_id,
+                from_stage,
+                to_stage,
+                by_user,
+                note
+            )
+
+            VALUES (
+                $1, $2, $3, 'handover_scheduled', $4, $5
+            )
+        `, [
+            companyId,
+            bookingId,
+            booking.stage,
+            userId,
+            JSON.stringify({
+                action: booking.handover_scheduled_at
+                    ? "handover_rescheduled"
+                    : "handover_scheduled",
+                previous_scheduled_at:
+                    booking.handover_scheduled_at,
+                handover_scheduled_at:
+                    scheduledDate.toISOString(),
+                handover_remarks:
+                    cleanText(handover_remarks) || null
+            })
+        ]);
+
+        // 15. Commit transaction
+
+        await client.query("COMMIT");
+
+        // 16. Return success response
+
+        return res.status(200).json({
+            success: true,
+            message: "Handover scheduled successfully",
+            data: updated.rows[0]
+        });
+
+    } catch (error) {
+
+        if (client) {
+            await client.query("ROLLBACK")
+                .catch(console.error);
+        }
+
+        console.error("Schedule handover error:", error);
+
+        return res.status(error.status || 500).json({
+            success: false,
+            message: error.status
+                ? error.message
+                : "Failed to schedule handover"
+        });
+
+    } finally {
+
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+
+
 // ========================================
 // PATCH /api/bookings/:booking_id/deliver
 // Accountant completes delivery once the gate pass is issued
