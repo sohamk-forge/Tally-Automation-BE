@@ -2016,14 +2016,17 @@ router.get("/allocation-pending", async (req, res) => {
                 -- Regular finance booking
 
                 (
-                    b.payment_type = 'finance'
+    b.payment_type = 'finance'
 
-                    AND b.do_received_at IS NOT NULL
+    AND COALESCE(p.total_paid, 0)
+        >= GREATEST(b.total - b.financed, 0)
 
-                    AND NULLIF(
-                        TRIM(b.do_number), ''
-                    ) IS NOT NULL
-                )
+    AND b.do_received_at IS NOT NULL
+
+    AND NULLIF(
+        TRIM(b.do_number), ''
+    ) IS NOT NULL
+)
             )
 
 
@@ -2630,10 +2633,16 @@ router.patch("/:booking_id/allocate", async (req, res) => {
             totalPaid >= bookingAmount &&
             totalPaid > 0;
 
+       const requiredDownPayment = Math.max(
+                           0,
+                          totalAmount - toPaise(booking.financed)
+        );
+
         const isFinanceEligible =
-            booking.payment_type === "finance" &&
-            Boolean(booking.do_received_at) &&
-            Boolean(cleanText(booking.do_number));
+        booking.payment_type === "finance" &&
+       totalPaid >= requiredDownPayment &&
+       Boolean(booking.do_received_at) &&
+       Boolean(cleanText(booking.do_number));
 
 
         if (
@@ -2644,7 +2653,7 @@ router.patch("/:booking_id/allocate", async (req, res) => {
 
             fail(
                 409,
-                "Booking payment or finance DO confirmation is required"
+                "Booking payment or finance down payment and DO confirmation is required"
             );
         }
 
@@ -2745,14 +2754,17 @@ router.patch("/:booking_id/allocate", async (req, res) => {
                     OR
 
                     (
-                        b.payment_type = 'finance'
+                       b.payment_type = 'finance'
 
-                        AND b.do_received_at IS NOT NULL
+                     AND COALESCE(p.total_paid, 0)
+                       >= GREATEST(b.total - b.financed, 0)
 
-                        AND NULLIF(
-                            TRIM(b.do_number), ''
-                        ) IS NOT NULL
-                    )
+                      AND b.do_received_at IS NOT NULL
+
+                     AND NULLIF(
+                      TRIM(b.do_number), ''
+                      ) IS NOT NULL
+                   )
                 )
 
                 ORDER BY
