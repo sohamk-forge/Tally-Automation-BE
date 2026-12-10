@@ -3646,6 +3646,381 @@ await client.query(`
 
 
 
+// ========================================
+// PATCH /api/bookings/:booking_id/release-allocation
+// ========================================
+
+router.patch("/:booking_id/release-allocation", async (req, res) => {
+
+    let client;
+
+    try {
+
+        // 1. Extract request details
+
+        const bookingId = Number(req.params.booking_id);
+
+        const {
+            company_id,
+            allocation_release_reason
+        } = req.body || {};
+
+        const companyId = Number(company_id);
+
+        // 2. Validate IDs
+
+        if (
+            !isValidId(bookingId) ||
+            !isValidId(companyId)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid booking_id and company_id are required"
+            });
+        }
+
+        // 3. Validate release reason
+
+        if (
+            typeof allocation_release_reason !== "string" ||
+            !allocation_release_reason.trim()
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Allocation release reason is required"
+            });
+        }
+
+        const releaseReason =
+            allocation_release_reason.trim();
+
+        const fail = (status, message) => {
+            const error = new Error(message);
+            error.status = status;
+            throw error;
+        };
+
+        // 4. Authenticate user
+
+        const auth = await authForCompany(
+            req,
+            res,
+            companyId
+        );
+
+        if (!auth) return;
+
+        const { userId } = auth;
+
+        // 5. Start transaction
+
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+        // 6. Fetch and lock booking
+
+        const found = await client.query(`
+            SELECT *,
+                payment_due_at <= NOW() AS is_overdue
+            FROM ${DB_SCHEMA}.bookings
+            WHERE id = $1
+            AND company_id = $2
+            FOR UPDATE
+        `, [
+            bookingId,
+            companyId
+        ]);
+
+        if (!found.rowCount) {
+            fail(404, "Booking not found");
+        }
+
+        const booking = found.rows[0];
+
+        // 7. Validate manager or admin access
+
+        if (!(await hasExchangeRole(
+            client,
+            userId,
+            companyId,
+            booking.branch_id,
+            ALLOCATE_ROLES
+        ))) {
+            fail(
+                403,
+                "Manager or admin access required"
+            );
+        }
+
+        // 8. Prevent release of delivered bookings
+
+        if (
+            booking.delivered_at ||
+            booking.stage === "delivered"
+        ) {
+            fail(409, "Delivered booking cannot be released");
+        }
+
+        // 9. Prevent release of approved allocations
+
+        if (
+            booking.allocation_status === "approved" ||
+            booking.allocation_approved_at
+        ) {
+            fail(
+                409,
+                "Approved allocation cannot be released"
+            );
+        }
+
+        // 10. Validate allocation status
+
+        if (
+            !["allocated", "expired"].includes(
+                booking.allocation_status
+            ) ||
+            !booking.allocated_at ||
+            !booking.chassis_no
+        ) {
+            fail(
+                409,
+                "Booking does not have an active allocation"
+            );
+        }
+
+        // 11. Validate payment type
+
+        if (booking.payment_type !== "cash") {
+            fail(
+                409,
+                "Overdue allocation release is applicable only to cash bookings"
+            );
+        }
+
+        // 12. Validate payment deadline
+
+        if (!booking.payment_due_at) {
+            fail(
+                409,
+                "Payment deadline is not available"
+            );
+        }
+
+        if (!booking.is_overdue) {
+            fail(
+                409,
+                "Payment deadline has not expired yet"
+            );
+        }
+
+        // 13. Calculate customer payments
+
+        const paymentResult = await client.query(`
+            SELECT
+                COALESCE(
+                    SUM(amount) FILTER (
+                        WHERE status = 'posted'
+                    ), 0
+                ) AS total_paid,
+                COUNT(*) FILTER (
+                    WHERE status = 'queued'
+                ) AS queued_count
+            FROM ${DB_SCHEMA}.receipts
+            WHERE company_id = $1
+            AND booking_id = $2
+        `, [
+            companyId,
+            bookingId
+        ]);
+
+        // Prevent release while payment is being processed
+
+        if (Number(paymentResult.rows[0].queued_count) > 0) {
+            fail(
+                409,
+                "Payment processing is pending. Verify receipts before release"
+            );
+        }
+
+        const totalPaid = toPaise(
+            paymentResult.rows[0].total_paid
+        );
+
+        const totalAmount = toPaise(
+            booking.total
+        );
+
+        const remainingAmount =
+            totalAmount - totalPaid;
+
+        // 14. Prevent release of fully paid bookings
+
+        if (remainingAmount <= 0) {
+            fail(
+                409,
+                "Full payment is completed. Allocation cannot be released"
+            );
+        }
+
+        // 15. Determine booking stage after release
+
+        const bookingAmount = toPaise(
+            booking.booking_amount
+        );
+
+        const nextStage =
+            totalPaid >= bookingAmount && totalPaid > 0
+                ? "booking_paid"
+                : "booked";
+
+        // 16. Preserve previous vehicle details
+
+        const releasedVehicle = {
+            chassis_no: booking.chassis_no,
+            key_no: booking.key_no,
+            batch_no: booking.batch_no
+        };
+
+        // 17. Release vehicle allocation
+
+        const updated = await client.query(`
+            UPDATE ${DB_SCHEMA}.bookings
+
+            SET stage = $1,
+
+                allocation_status = 'released',
+
+                chassis_no = NULL,
+
+                key_no = NULL,
+
+                batch_no = NULL,
+
+                engine_no = NULL,
+
+                battery_no = NULL,
+
+                allocated_at = NULL,
+
+                allocated_by = NULL,
+
+                payment_due_at = NULL,
+
+                handover_scheduled_at = NULL,
+
+                handover_scheduled_by = NULL,
+
+                handover_remarks = NULL,
+
+                allocation_released_at = NOW(),
+
+                allocation_released_by = $2,
+
+                allocation_release_reason = $3,
+
+                updated_at = NOW()
+
+            WHERE id = $4
+
+            AND company_id = $5
+
+            RETURNING *
+        `, [
+            nextStage,
+            userId,
+            releaseReason,
+            bookingId,
+            companyId
+        ]);
+
+        // 18. Record booking event
+
+        await client.query(`
+            INSERT INTO ${DB_SCHEMA}.booking_events (
+                company_id,
+                booking_id,
+                from_stage,
+                to_stage,
+                by_user,
+                note
+            )
+
+            VALUES ($1, $2, $3, $4, $5, $6)
+        `, [
+            companyId,
+            bookingId,
+            booking.stage,
+            nextStage,
+            userId,
+            JSON.stringify({
+                action: "allocation_released",
+                reason: releaseReason,
+                released_vehicle: releasedVehicle,
+                previous_payment_due_at:
+                    booking.payment_due_at,
+                previous_allocated_at:
+                    booking.allocated_at,
+                previous_allocated_by:
+                    booking.allocated_by,
+                previous_engine_no:
+                    booking.engine_no,
+                previous_battery_no:
+                    booking.battery_no,
+                previous_handover_scheduled_at:
+                    booking.handover_scheduled_at,
+                total_paid: toAmount(totalPaid),
+                remaining_amount:
+                    toAmount(remainingAmount)
+            })
+        ]);
+
+        // 19. Commit transaction
+
+        await client.query("COMMIT");
+
+        // 20. Return success response
+
+        return res.status(200).json({
+            success: true,
+            message: "Overdue bike allocation released successfully",
+            data: {
+                ...updated.rows[0],
+                released_vehicle: releasedVehicle,
+                total_paid: toAmount(totalPaid),
+                remaining_amount:
+                    toAmount(remainingAmount)
+            }
+        });
+
+    } catch (error) {
+
+        if (client) {
+            await client.query("ROLLBACK")
+                .catch(console.error);
+        }
+
+        console.error(
+            "Release allocation error:",
+            error
+        );
+
+        return res.status(error.status || 500).json({
+            success: false,
+            message: error.status
+                ? error.message
+                : "Failed to release bike allocation"
+        });
+
+    } finally {
+
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+
 
 // ========================================
 // PATCH /api/bookings/:booking_id/deliver
