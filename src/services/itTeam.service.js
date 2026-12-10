@@ -69,6 +69,18 @@ export const isItMember = async (userId, companyId) => {
   return rows.length > 0;
 };
 
+// Anyone who belongs to the company: a member of any kind, or someone with access through the connector.
+export const isCompanyUser = async (userId, companyId) => {
+  const { rows } = await pool.query(
+    `SELECT 1 FROM ${S}.company_members WHERE user_id = $1 AND company_id = $2
+     UNION ALL
+     SELECT 1 FROM ${S}.connector_pairing_tokens WHERE user_id = $1 AND company_id = $2 AND is_used
+     LIMIT 1`,
+    [userId, companyId]
+  );
+  return rows.length > 0;
+};
+
 /* ---------- company setup (done by us) ---------- */
 
 // The same starting roles existing companies got from the seed migration.

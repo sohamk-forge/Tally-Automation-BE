@@ -1,5 +1,6 @@
 /**
- * IT Team console, mounted at /api/it. Every company route is limited to that company's IT people.
+ * IT Team console, mounted at /api/it. Company routes are limited to that company's IT people,
+ * except listing branches, which anyone in the company may do.
  */
 import express from "express";
 import { verifySession } from "supertokens-node/recipe/session/framework/express/index.js";
@@ -27,6 +28,17 @@ export const createItTeamRouter = ({ auth = verifySession(), sendLink = sendLogi
   router.get("/me", auth, handle(async (req) => {
     const userId = await getLocalUserId(req.session.getUserId());
     return { companies: userId ? await it.getItCompanies(userId) : [] };
+  }));
+
+  // Registered before the IT-only router below: other pages need the branch list too.
+  // Creating and changing branches stays with the IT Team.
+  router.get("/companies/:companyId/branches", auth, handle(async (req) => {
+    const userId = await getLocalUserId(req.session.getUserId());
+    const companyId = Number(req.params.companyId);
+    if (!userId || !Number.isInteger(companyId) || !(await it.isCompanyUser(userId, companyId))) {
+      throw new it.ItError(403, "You don't have access to this company");
+    }
+    return it.listBranches(companyId);
   }));
 
   const company = express.Router({ mergeParams: true });
@@ -76,7 +88,6 @@ export const createItTeamRouter = ({ auth = verifySession(), sendLink = sendLogi
   company.delete("/people/:userId", handle((req) =>
     it.removePerson({ companyId: req.it.companyId, userId: req.params.userId })));
 
-  company.get("/branches", handle((req) => it.listBranches(req.it.companyId)));
   company.post("/branches", handle((req) => it.createBranch({
     companyId: req.it.companyId,
     code: req.body?.code,
