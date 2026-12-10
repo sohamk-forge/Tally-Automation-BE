@@ -13,6 +13,7 @@ import {
   networkInterceptor,
   startSupertokensMonitor,
 } from "./supertokensFailover.js";
+import { allowedOrigins, defaultOrigin } from "./origins.js";
 
 export const initSupertokens = () => {
   supertokens.init({
@@ -28,7 +29,17 @@ export const initSupertokens = () => {
     appInfo: {
       appName: "Tally Automation",
       apiDomain: process.env.API_DOMAIN,
-      websiteDomain: process.env.FRONTEND_URL,
+      // FRONTEND_URL can list several frontends, but SuperTokens needs exactly
+      // one origin per request: echo the caller's origin when it is allowed
+      // (so reset/magic links point back at the frontend the user is on),
+      // otherwise fall back to the first configured frontend.
+      origin: (input) => {
+        const requestOrigin =
+          input?.request?.getHeaderValue("origin") ?? input?.userContext?.frontendOrigin;
+        return requestOrigin && allowedOrigins.includes(requestOrigin)
+          ? requestOrigin
+          : defaultOrigin;
+      },
       apiBasePath: "/auth",
       websiteBasePath: "/login",
     },
