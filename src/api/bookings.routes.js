@@ -3323,6 +3323,303 @@ router.patch("/:booking_id/schedule-handover", async (req, res) => {
 
 
 // ========================================
+// PATCH /api/bookings/:booking_id/approve-allocation
+// ========================================
+
+router.patch("/:booking_id/approve-allocation", async (req, res) => {
+
+    let client;
+
+    try {
+
+        const bookingId = Number(req.params.booking_id);
+        const companyId = Number(req.body?.company_id);
+
+        // 1. Validate IDs
+
+        if (
+            !isValidId(bookingId) ||
+            !isValidId(companyId)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid booking_id and company_id are required"
+            });
+        }
+
+        const fail = (status, message) => {
+            const error = new Error(message);
+            error.status = status;
+            throw error;
+        };
+
+        // 2. Authenticate user
+
+        const auth = await authForCompany(
+            req,
+            res,
+            companyId
+        );
+
+        if (!auth) return;
+
+        const { userId } = auth;
+
+        // 3. Start transaction
+
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+        // 4. Fetch booking
+
+        const found = await client.query(`
+            SELECT *
+            FROM ${DB_SCHEMA}.bookings
+            WHERE id = $1
+            AND company_id = $2
+            FOR UPDATE
+        `, [
+            bookingId,
+            companyId
+        ]);
+
+        if (!found.rowCount) {
+            fail(404, "Booking not found");
+        }
+
+        const booking = found.rows[0];
+
+        // 5. Validate role
+
+        if (!(await hasExchangeRole(
+            client,
+            userId,
+            companyId,
+            booking.branch_id,
+            ALLOCATE_ROLES
+        ))) {
+            fail(403, "Manager or admin access required");
+        }
+
+        // 6. Prevent duplicate approval
+
+        if (
+            booking.allocation_status === "approved" ||
+            booking.allocation_approved_at
+        ) {
+            fail(409, "Allocation is already approved");
+        }
+
+        // 7. Validate delivery status
+
+        if (booking.delivered_at) {
+            fail(409, "Booking is already delivered");
+        }
+
+        // 8. Validate bike allocation
+
+        if (
+            booking.allocation_status !== "allocated" ||
+            !booking.allocated_at ||
+            !booking.chassis_no
+        ) {
+            fail(409, "Bike allocation is required");
+        }
+
+        // 9. Validate handover scheduling
+
+        if (
+            booking.stage !== "handover_scheduled" ||
+            !booking.handover_scheduled_at
+        ) {
+            fail(409, "Schedule handover before final approval");
+        }
+
+        // 10. Validate exchange approval
+
+        if (
+            booking.exchange &&
+            booking.exchange_status !== "approved"
+        ) {
+            fail(409, "Exchange approval is pending");
+        }
+
+        // 11. Fetch completed payments
+
+        const paymentResult = await client.query(`
+            SELECT COALESCE(SUM(amount), 0) AS total_paid
+            FROM ${DB_SCHEMA}.receipts
+            WHERE company_id = $1
+            AND booking_id = $2
+            AND status = 'posted'
+        `, [
+            companyId,
+            bookingId
+        ]);
+
+        const totalPaid = toPaise(
+            paymentResult.rows[0].total_paid
+        );
+
+        const totalAmount = toPaise(booking.total);
+
+        // 12. Validate cash payment
+
+        if (booking.payment_type === "cash") {
+
+            if (totalPaid < totalAmount) {
+                fail(
+                    409,
+                    "Full cash payment is required before final approval"
+                );
+            }
+        }
+
+        // 13. Validate finance payment
+
+        else if (booking.payment_type === "finance") {
+
+            if (
+                !booking.do_number ||
+                !booking.do_received_at
+            ) {
+                fail(
+                    409,
+                    "Finance DO confirmation is required"
+                );
+            }
+
+            const financedAmount = toPaise(
+                booking.financed || 0
+            );
+
+            const requiredDownPayment = Math.max(
+                0,
+                totalAmount - financedAmount
+            );
+
+            if (totalPaid < requiredDownPayment) {
+                fail(
+                    409,
+                    "Finance down payment is incomplete"
+                );
+            }
+        }
+
+        else {
+            fail(409, "Invalid booking payment type");
+        }
+
+        // 14. Update allocation approval
+
+        const updated = await client.query(`
+            UPDATE ${DB_SCHEMA}.bookings
+
+            SET allocation_status = 'approved',
+                allocation_approved_at = NOW(),
+                allocation_approved_by = $1,
+                stage = 'allocation_approved',
+                payment_due_at = NULL,
+                updated_at = NOW()
+
+            WHERE id = $2
+            AND company_id = $3
+
+            RETURNING
+                id,
+                company_id,
+                customer_id,
+                branch_id,
+                payment_type,
+                chassis_no,
+                stage,
+                allocation_status,
+                allocation_approved_at,
+                allocation_approved_by,
+                handover_scheduled_at,
+                payment_due_at,
+                updated_at
+        `, [
+            userId,
+            bookingId,
+            companyId
+        ]);
+
+        // 15. Create booking event
+
+        await client.query(`
+            INSERT INTO ${DB_SCHEMA}.booking_events (
+                company_id,
+                booking_id,
+                from_stage,
+                to_stage,
+                by_user,
+                note
+            )
+            VALUES (
+                $1,
+                $2,
+                $3,
+                'allocation_approved',
+                $4,
+                $5
+            )
+        `, [
+            companyId,
+            bookingId,
+            booking.stage,
+            userId,
+            JSON.stringify({
+                action: "allocation_approved",
+                payment_type: booking.payment_type,
+                chassis_no: booking.chassis_no,
+                total_paid: toAmount(totalPaid),
+                total_amount: toAmount(totalAmount)
+            })
+        ]);
+
+        // 16. Commit transaction
+
+        await client.query("COMMIT");
+
+        return res.status(200).json({
+            success: true,
+            message: "Final allocation approved successfully",
+            data: {
+                ...updated.rows[0],
+                total_paid: toAmount(totalPaid)
+            }
+        });
+
+    } catch (error) {
+
+        if (client) {
+            await client.query("ROLLBACK")
+                .catch(console.error);
+        }
+
+        console.error("Allocation approval error:", error);
+
+        return res.status(error.status || 500).json({
+            success: false,
+            message: error.status
+                ? error.message
+                : "Failed to approve allocation"
+        });
+
+    } finally {
+
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+
+
+
+// ========================================
 // PATCH /api/bookings/:booking_id/deliver
 // Accountant completes delivery once the gate pass is issued
 // ========================================
