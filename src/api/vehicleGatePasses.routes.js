@@ -394,6 +394,8 @@ router.patch("/:id/issue", async (req, res) => {
             SELECT
                 b.id,
                 b.stage,
+                b.allocation_status,
+                b.allocation_approved_at,
                 b.chassis_no,
                 b.colour,
                 c.name AS customer_name,
@@ -425,14 +427,19 @@ router.patch("/:id/issue", async (req, res) => {
                 message: "Booking not found"
             });
         }
+if (
+    booking.stage !== "allocation_approved" ||
+    booking.allocation_status !== "approved" ||
+    !booking.allocation_approved_at ||
+    !booking.chassis_no
+) {
+    await client.query("ROLLBACK");
 
-        if (booking.stage !== "allocated" || !booking.chassis_no) {
-            await client.query("ROLLBACK");
-            return res.status(409).json({
-                success: false,
-                message: "The manager must allocate the bike before the gate pass is issued"
-            });
-        }
+    return res.status(409).json({
+        success: false,
+        message: "Final allocation approval is required before issuing the gate pass"
+    });
+}
 
         const branchResult = await client.query(`
             SELECT code

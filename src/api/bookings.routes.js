@@ -3548,6 +3548,34 @@ router.patch("/:booking_id/approve-allocation", async (req, res) => {
 
         // 15. Create booking event
 
+            // Create pending gate pass after final allocation approval
+
+await client.query(`
+    INSERT INTO ${DB_SCHEMA}.vehicle_gate_passes (
+        company_id,
+        branch_id,
+        booking_id,
+        customer_id,
+        status,
+        source,
+        created_by
+    )
+    VALUES ($1, $2, $3, $4, 'pending', $5, $6)
+
+    ON CONFLICT (company_id, booking_id)
+    DO NOTHING
+`, [
+    companyId,
+    booking.branch_id,
+    bookingId,
+    booking.customer_id,
+    "allocation_approval",
+    userId
+]);
+
+
+
+
         await client.query(`
             INSERT INTO ${DB_SCHEMA}.booking_events (
                 company_id,
@@ -3683,13 +3711,18 @@ router.patch("/:booking_id/deliver", async (req, res) => {
             });
         }
 
-        if (booking.stage !== "allocated") {
+        if (
+            booking.stage !== "allocation_approved" ||
+            booking.allocation_status !== "approved" ||
+            !booking.allocation_approved_at
+        ) {
             await client.query("ROLLBACK");
+
             return res.status(409).json({
-                success: false,
-                message: "Only an allocated booking can be delivered"
-            });
-        }
+            success: false,
+            message: "Final allocation approval is required before delivery"
+           });
+       }
 
         const pass = await client.query(`
             SELECT status
@@ -3710,6 +3743,7 @@ router.patch("/:booking_id/deliver", async (req, res) => {
             UPDATE ${DB_SCHEMA}.bookings
 
             SET stage = 'delivered',
+                allocation_status = 'delivered',
                 delivered_at = NOW(),
                 delivered_by = $1,
                 updated_at = NOW()
@@ -3724,8 +3758,14 @@ router.patch("/:booking_id/deliver", async (req, res) => {
             INSERT INTO ${DB_SCHEMA}.booking_events (
                 company_id, booking_id, from_stage, to_stage, by_user, note
             )
-            VALUES ($1, $2, 'allocated', 'delivered', $3, $4)
-        `, [company_id, bookingId, userId, "Delivery completed"]);
+           VALUES ($1, $2, $3, 'delivered', $4, $5)
+`, [
+    company_id,
+    bookingId,
+    booking.stage,
+    userId,
+    "Delivery completed"
+]);
 
         await client.query("COMMIT");
 
