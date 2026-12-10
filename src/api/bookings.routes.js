@@ -4254,14 +4254,20 @@ router.get("/:booking_id", async (req, res) => {
 // GET /api/bookings/:booking_id/progress
 // ========================================
 
+
+// ========================================
+// GET /api/bookings/:booking_id/progress
+// ========================================
+
 router.get("/:booking_id/progress", async (req, res) => {
 
     try {
 
+        // 1. Extract and validate IDs
+
         const booking_id = Number(req.params.booking_id);
         const company_id = Number(req.query.company_id);
 
-        // 1. Validate IDs
         if (
             !isValidId(booking_id) ||
             !isValidId(company_id)
@@ -4272,7 +4278,8 @@ router.get("/:booking_id/progress", async (req, res) => {
             });
         }
 
-        // 2. Check authenticated user
+        // 2. Authenticate user
+
         const userId = await resolveUserId(req);
 
         if (!userId) {
@@ -4282,25 +4289,29 @@ router.get("/:booking_id/progress", async (req, res) => {
             });
         }
 
-        // 3. Check company access
+        // 3. Validate company access
+
         if (!(await assertCompanyAccess(
-            req, res, company_id
+            req,
+            res,
+            company_id
         ))) {
             return;
         }
 
         // 4. Fetch booking details
-        const result = await pool.query(
-            `
+
+        const result = await pool.query(`
             ${bookingDetailsQuery}
 
             WHERE b.id = $1
             AND b.company_id = $2
-            `,
-            [booking_id, company_id]
-        );
+        `, [
+            booking_id,
+            company_id
+        ]);
 
-        if (result.rowCount === 0) {
+        if (!result.rowCount) {
             return res.status(404).json({
                 success: false,
                 message: "Booking not found"
@@ -4309,66 +4320,382 @@ router.get("/:booking_id/progress", async (req, res) => {
 
         const booking = result.rows[0];
 
-        // 5. Define booking stages
+        // 5. Fetch customer payment details
+
+        const paymentResult = await pool.query(`
+            SELECT
+                COALESCE(
+                    SUM(amount) FILTER (
+                        WHERE status = 'posted'
+                    ), 0
+                ) AS total_paid,
+
+                COALESCE(
+                    SUM(amount) FILTER (
+                        WHERE status = 'queued'
+                    ), 0
+                ) AS pending_payment,
+
+                COUNT(*) FILTER (
+                    WHERE status = 'posted'
+                ) AS receipt_count
+
+            FROM ${DB_SCHEMA}.receipts
+
+            WHERE company_id = $1
+            AND booking_id = $2
+        `, [
+            company_id,
+            booking_id
+        ]);
+
+        const payment = paymentResult.rows[0];
+
+        // Convert amounts to paise for accurate comparison
+
+        const toMinorUnits = (value) =>
+            Math.round(Number(value || 0) * 100);
+
+        const formatAmount = (value) =>
+            (value / 100).toFixed(2);
+
+        const totalAmount = toMinorUnits(
+            booking.total
+        );
+
+        const bookingAmount = toMinorUnits(
+            booking.booking_amount
+        );
+
+        const totalPaid = toMinorUnits(
+            payment.total_paid
+        );
+
+        const financedAmount = toMinorUnits(
+            booking.financed
+        );
+
+        const pendingPayment = toMinorUnits(
+            payment.pending_payment
+        );
+
+        const isFinance =
+            booking.payment_type === "finance";
+
+        // Finance customers pay the non-financed amount
+
+        const requiredPayment = isFinance
+            ? Math.max(0, totalAmount - financedAmount)
+            : totalAmount;
+
+        const remainingAmount = Math.max(
+            0,
+            requiredPayment - totalPaid
+        );
+
+        const bookingPaid =
+            totalPaid >= bookingAmount;
+
+        const fullPaymentCompleted =
+            totalPaid >= requiredPayment;
+
+        // 6. Validate finance DO
+
+        const doReceived = Boolean(
+            booking.do_number &&
+            booking.do_received_at
+        );
+
+        const paymentCompleted = isFinance
+            ? fullPaymentCompleted && doReceived
+            : fullPaymentCompleted;
+
+        // 7. Fetch gate pass details
+
+        const gatePassResult = await pool.query(`
+            SELECT
+                id,
+                status,
+                gate_pass_no,
+                issued_at,
+                issued_by
+
+            FROM ${DB_SCHEMA}.vehicle_gate_passes
+
+            WHERE company_id = $1
+            AND booking_id = $2
+        `, [
+            company_id,
+            booking_id
+        ]);
+
+        const gatePass =
+            gatePassResult.rows[0] || null;
+
+        const gatePassIssued = Boolean(
+            gatePass &&
+            gatePass.status === "issued" &&
+            gatePass.gate_pass_no &&
+            gatePass.issued_at
+        );
+
+        // 8. Calculate allocation status
+
+        const allocationStatus =
+            booking.allocation_status || "pending";
+
+        const isExpired =
+            allocationStatus === "expired";
+
+        const isReleased =
+            allocationStatus === "released";
+
+        const isDelivered = Boolean(
+            booking.stage === "delivered" &&
+            booking.delivered_at
+        );
+
+        const isAllocated = Boolean(
+            booking.chassis_no &&
+            booking.allocated_at &&
+            [
+                "allocated",
+                "approved",
+                "delivered"
+            ].includes(allocationStatus)
+        );
+
+        const handoverScheduled = Boolean(
+            isAllocated &&
+            booking.handover_scheduled_at
+        );
+
+        const allocationApproved = Boolean(
+            booking.allocation_approved_at &&
+            [
+                "approved",
+                "delivered"
+            ].includes(allocationStatus)
+        );
+
+        const isOverdue = Boolean(
+            booking.payment_type === "cash" &&
+            booking.payment_due_at &&
+            new Date(booking.payment_due_at).getTime()
+                <= Date.now() &&
+            remainingAmount > 0 &&
+            !isDelivered &&
+            !allocationApproved &&
+            !isReleased
+        );
+
+        // 9. Define progress milestones
+
         const stages = [
+
             {
                 key: "booked",
                 label: "Customer Onboarding",
-                percentage: 25
+                weight: 10,
+                completed: true
             },
+
             {
-                key: "payment_completed",
-                label: "Cashier Payment",
-                percentage: 50
+                key: "booking_paid",
+                label: "Booking Payment",
+                weight: 10,
+                completed: bookingPaid
             },
+
             {
                 key: "allocated",
                 label: "Manager Bike Allocation",
-                percentage: 75
+                weight: 20,
+                completed: isAllocated
             },
+
+            {
+                key: "handover_scheduled",
+                label: "Handover Scheduling",
+                weight: 10,
+                completed: handoverScheduled
+            },
+
+            {
+                key: isFinance
+                    ? "do_received"
+                    : "payment_completed",
+
+                label: isFinance
+                    ? "Down Payment and Finance DO"
+                    : "Full Cash Payment",
+
+                weight: 10,
+                completed: paymentCompleted
+            },
+
+            {
+                key: "allocation_approved",
+                label: "Final Allocation Approval",
+                weight: 15,
+                completed: allocationApproved
+            },
+
+            {
+                key: "gate_pass_issued",
+                label: "Gate Pass Issuance",
+                weight: 15,
+                completed: gatePassIssued
+            },
+
             {
                 key: "delivered",
                 label: "Vehicle Delivery",
-                percentage: 100
+                weight: 10,
+                completed: isDelivered
             }
         ];
 
-        // 6. Find current stage
-        const currentIndex = stages.findIndex(
-            stage => stage.key === booking.stage
+        // 10. Calculate progress percentage
+
+        const progressPercentage = stages.reduce(
+            (total, stage) =>
+                total + (
+                    stage.completed
+                        ? stage.weight
+                        : 0
+                ),
+            0
         );
 
-        if (currentIndex === -1) {
-            return res.status(409).json({
-                success: false,
-                message: "Invalid booking stage"
-            });
-        }
+        const completedStages = stages.filter(
+            stage => stage.completed
+        ).length;
 
-        // 7. Calculate progress
-        const progressPercentage =
-            stages[currentIndex].percentage;
+        const nextStageIndex = stages.findIndex(
+            stage => !stage.completed
+        );
+
+        let cumulativePercentage = 0;
 
         const progressStages = stages.map(
-            (stage, index) => ({
-                stage: stage.key,
-                label: stage.label,
-                percentage: stage.percentage,
+            (stage, index) => {
 
-                completed: index <= currentIndex,
+                cumulativePercentage += stage.weight;
 
-                status:
-                    index <= currentIndex
-                        ? "completed"
-                        : index === currentIndex + 1
-                            ? "in_progress"
-                            : "pending"
-            })
+                let status = stage.completed
+                    ? "completed"
+                    : index === nextStageIndex
+                        ? "in_progress"
+                        : "pending";
+
+                if (stage.key === "allocated") {
+
+                    if (isExpired) {
+                        status = "expired";
+                    }
+
+                    if (isReleased) {
+                        status = "released";
+                    }
+                }
+
+                return {
+                    stage: stage.key,
+                    label: stage.label,
+                    percentage: cumulativePercentage,
+                    weight: stage.weight,
+                    completed: stage.completed,
+                    status
+                };
+            }
         );
 
-        // 8. Fetch booking event history
-        const history = await pool.query(
-            `
+        // 11. Determine current workflow status
+
+        let workflowStatus = booking.stage;
+
+        if (isDelivered) {
+            workflowStatus = "delivered";
+        } else if (isExpired) {
+            workflowStatus = "allocation_expired";
+        } else if (isReleased) {
+            workflowStatus = "allocation_released";
+        } else if (gatePassIssued) {
+            workflowStatus = "gate_pass_issued";
+        } else if (allocationApproved) {
+            workflowStatus = "allocation_approved";
+        } else if (handoverScheduled) {
+            workflowStatus = "handover_scheduled";
+        }
+
+        // 12. Determine next required action
+
+        let nextAction = null;
+
+        if (isDelivered) {
+
+            nextAction = null;
+
+        } else if (isExpired) {
+
+            nextAction =
+                "Manager must review expired allocation";
+
+        } else if (isReleased) {
+
+            nextAction =
+                "Booking awaiting bike reallocation";
+
+        } else if (isOverdue) {
+
+            nextAction =
+                "Overdue payment requires manager review";
+
+        } else if (!bookingPaid) {
+
+            nextAction =
+                "Complete booking payment";
+
+        } else if (isFinance && !paymentCompleted) {
+
+            nextAction =
+                "Complete finance down payment and DO confirmation";
+
+        } else if (!isAllocated) {
+
+            nextAction =
+                "Manager bike allocation required";
+
+        } else if (!handoverScheduled) {
+
+            nextAction =
+                "Schedule vehicle handover";
+
+        } else if (!paymentCompleted) {
+
+            nextAction =
+                "Complete remaining payment";
+
+        } else if (!allocationApproved) {
+
+            nextAction =
+                "Final allocation approval required";
+
+        } else if (!gatePassIssued) {
+
+            nextAction =
+                "Issue vehicle gate pass";
+
+        } else {
+
+            nextAction =
+                "Complete vehicle delivery";
+        }
+
+        // 13. Fetch booking history
+
+        const history = await pool.query(`
             SELECT
                 id,
                 from_stage,
@@ -4383,14 +4710,19 @@ router.get("/:booking_id/progress", async (req, res) => {
             AND booking_id = $2
 
             ORDER BY id ASC
-            `,
-            [company_id, booking_id]
-        );
+        `, [
+            company_id,
+            booking_id
+        ]);
 
-        // 9. Return progress response
+        // 14. Return progress response
+
         return res.status(200).json({
+
             success: true,
-            message: "Booking progress fetched successfully",
+
+            message:
+                "Booking progress fetched successfully",
 
             data: {
 
@@ -4410,25 +4742,167 @@ router.get("/:booking_id/progress", async (req, res) => {
 
                 total_amount: booking.total,
                 booking_amount: booking.booking_amount,
-
                 advance: booking.advance,
                 financed: booking.financed,
 
                 current_stage: booking.stage,
 
+                workflow_status: workflowStatus,
+
+                allocation_status: allocationStatus,
+
                 progress_percentage: progressPercentage,
 
-                completed_stages: currentIndex + 1,
+                completed_stages: completedStages,
+
                 total_stages: stages.length,
+
+                next_action: nextAction,
 
                 stages: progressStages,
 
+                payment: {
+
+                    total_amount:
+                        formatAmount(totalAmount),
+
+                    required_customer_payment:
+                        formatAmount(requiredPayment),
+
+                    total_paid:
+                        formatAmount(totalPaid),
+
+                    remaining_amount:
+                        formatAmount(remainingAmount),
+
+                    pending_payment:
+                        formatAmount(pendingPayment),
+
+                    receipt_count:
+                        Number(payment.receipt_count),
+
+                    booking_paid: bookingPaid,
+
+                    payment_completed:
+                        fullPaymentCompleted,
+
+                    payment_due_at:
+                        booking.payment_due_at,
+
+                    is_overdue: isOverdue
+                },
+
+                finance: isFinance
+                    ? {
+                        finance_scheme_id:
+                            booking.finance_scheme_id,
+
+                        financed_amount:
+                            formatAmount(financedAmount),
+
+                        down_payment_required:
+                            formatAmount(requiredPayment),
+
+                        down_payment_completed:
+                            fullPaymentCompleted,
+
+                        do_number: booking.do_number,
+
+                        do_received: doReceived,
+
+                        do_received_at:
+                            booking.do_received_at,
+
+                        do_received_by:
+                            booking.do_received_by,
+
+                        finance_ready:
+                            paymentCompleted
+                    }
+                    : null,
+
                 allocation: {
+
+                    status: allocationStatus,
+
                     chassis_no: booking.chassis_no,
                     engine_no: booking.engine_no,
                     battery_no: booking.battery_no,
                     key_no: booking.key_no,
-                    batch_no: booking.batch_no
+                    batch_no: booking.batch_no,
+
+                    allocated_at: booking.allocated_at,
+                    allocated_by: booking.allocated_by,
+
+                    payment_due_at:
+                        booking.payment_due_at,
+
+                    is_expired: isExpired,
+                    is_released: isReleased,
+
+                    released_at:
+                        booking.allocation_released_at,
+
+                    released_by:
+                        booking.allocation_released_by,
+
+                    release_reason:
+                        booking.allocation_release_reason
+                },
+
+                handover: {
+
+                    scheduled: handoverScheduled,
+
+                    scheduled_at:
+                        booking.handover_scheduled_at,
+
+                    scheduled_by:
+                        booking.handover_scheduled_by,
+
+                    remarks:
+                        booking.handover_remarks
+                },
+
+                allocation_approval: {
+
+                    approved: allocationApproved,
+
+                    approved_at:
+                        booking.allocation_approved_at,
+
+                    approved_by:
+                        booking.allocation_approved_by
+                },
+
+                gate_pass: {
+
+                    id: gatePass?.id || null,
+
+                    status:
+                        gatePass?.status || "not_created",
+
+                    issued: gatePassIssued,
+
+                    gate_pass_no:
+                        gatePass?.gate_pass_no || null,
+
+                    issued_at:
+                        gatePass?.issued_at || null,
+
+                    issued_by:
+                        gatePass?.issued_by || null
+                },
+
+                delivery: {
+
+                    delivered: isDelivered,
+
+                    delivered_at:
+                        booking.delivered_at,
+
+                    delivered_by:
+                        booking.delivered_by
                 },
 
                 history: history.rows
@@ -4448,6 +4922,7 @@ router.get("/:booking_id/progress", async (req, res) => {
         });
     }
 });
+
 
 
 // ========================================
