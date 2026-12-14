@@ -5,7 +5,8 @@ import {
 
 // Convert E-TimeOffice punch date into timestamp
 function parsePunchDate(value) {
-    const match = String(value || "").match(
+
+    const match = String(value ?? "").match(
         /^(\d{2})\/(\d{2})\/(\d{4}) (\d{2}):(\d{2}):(\d{2})$/
     );
 
@@ -13,19 +14,35 @@ function parsePunchDate(value) {
         throw new Error(`Invalid punch date: ${value}`);
     }
 
-    const [, day, month, year, hour, minute, second] = match;
+    const [
+        ,
+        day,
+        month,
+        year,
+        hour,
+        minute,
+        second
+    ] = match;
 
-    const date = new Date(
-        `${year}-${month}-${day}T${hour}:${minute}:${second}+05:30`
-    );
+    const formatted =
+        `${year}-${month}-${day}T${hour}:${minute}:${second}`;
 
-    if (Number.isNaN(date.getTime())) {
-        throw new Error("Invalid punch timestamp");
+    const validationDate = new Date(`${formatted}Z`);
+
+    if (
+        Number.isNaN(validationDate.getTime()) ||
+        validationDate.toISOString().slice(0, 19) !== formatted
+    ) {
+        throw new Error(`Invalid punch date: ${value}`);
     }
 
-    return date.toISOString();
-}
+    // Convert Indian local time to UTC
+    const punchedAt = new Date(
+        `${formatted}+05:30`
+    );
 
+    return punchedAt.toISOString();
+}
 
 // Main synchronization function
 export async function syncAttendance({
