@@ -64,13 +64,28 @@ function parseAttendanceTime(date, time) {
 
 
 // Determine employee attendance status
-function getAttendanceStatus(firstIn, lastOut) {
+function getAttendanceStatus(
+    firstIn,
+    lastOut,
+    vendorStatus
+) {
 
-    if (firstIn && !lastOut) {
+    const status = String(
+        vendorStatus ?? ""
+    ).trim().toUpperCase();
+
+    // Employee has punched IN but not OUT
+    if (
+        status === "P" &&
+        firstIn &&
+        !lastOut
+    ) {
         return "present";
     }
 
+    // Employee has punched IN and OUT
     if (
+        status === "P" &&
         firstIn &&
         lastOut &&
         new Date(lastOut) >= new Date(firstIn)
@@ -78,9 +93,10 @@ function getAttendanceStatus(firstIn, lastOut) {
         return "checked_out";
     }
 
+    // Missing punches, weekly off,
+    // conflicting status or unknown status
     return "unknown";
 }
-
 
 // Main daily attendance synchronization
 export async function syncDailyAttendance({
@@ -223,7 +239,8 @@ export async function syncDailyAttendance({
 
             const status = getAttendanceStatus(
                 firstIn,
-                lastOut
+                lastOut,
+                record.Status
             );
 
             const isPresent = status === "present";
