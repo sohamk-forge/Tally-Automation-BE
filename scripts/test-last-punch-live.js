@@ -25,11 +25,38 @@ async function testLastPunchData() {
 
         const response = await downloadLastPunchData({
 
+            
+
             empcode: "ALL",
 
             lastRecord
 
         });
+
+        console.log("Cursor debugging:", JSON.stringify({
+    Error: response.Error,
+    Msg: response.Msg,
+
+    requested_cursor: lastRecord,
+
+    returned_max_record:
+        response.MaxRecord ?? null,
+
+    max_record_type:
+        typeof response.MaxRecord,
+
+    table_name:
+        response.TableName ?? null,
+
+    punch_data_type:
+        typeof response.PunchData,
+
+    records_received:
+        Array.isArray(response.PunchData)
+            ? response.PunchData.length
+            : null
+
+}, null, 4));
 
         if (
             response.Error !== false ||
