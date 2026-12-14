@@ -890,6 +890,14 @@ router.get("/", async (req, res) => {
             `;
         }
 
+        // 5b. Branch-limited people see only their branches (set by the page check)
+        if (Array.isArray(req.branchScope)) {
+            values.push(req.branchScope);
+            query += `
+                AND b.branch_id = ANY($${values.length}::int[])
+            `;
+        }
+
         // 6. Optional customer filter
         if (customer_id !== undefined) {
 
