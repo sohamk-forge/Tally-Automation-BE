@@ -865,6 +865,12 @@ async function fetchReceipts(req, res) {
             query += ` AND r.booking_id = $${params.length}`;
         }
 
+        // Branch-limited people see only their branches (set by the page check)
+        if (Array.isArray(req.branchScope)) {
+            params.push(req.branchScope);
+            query += ` AND r.branch_id = ANY($${params.length}::int[])`;
+        }
+
         query += " ORDER BY r.id DESC";
 
         const result = await pool.query(

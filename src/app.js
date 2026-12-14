@@ -283,6 +283,7 @@ import pdfServiceProxy from "./api/pdfServiceProxy.routes.js";
 
 import banksRoutes from "./api/banks.routes.js";
 import platformRoutes from "./api/platform.routes.js";
+import { requirePageAccess } from "./middleware/pageAccess.middleware.js";
 /* =================================
    MIDDLEWARE
 ================================= */
@@ -358,6 +359,7 @@ app.use("/api/connector/jobs/result", express.json({ limit: "500mb" }));
 app.use(
   "/api/pdf-service",
   ...requireSessionAndCompany(),
+  requirePageAccess,
   pdfServiceProxy
 );
 
@@ -372,6 +374,14 @@ app.use(express.urlencoded({ limit: "50mb", extended: true }));
 ================================= */
 
 app.use("/api/platform", platformRoutes());
+
+/* =================================
+   PAGE ACCESS
+   Every /api route below this line is checked against the person's pages (config/pageRules.js).
+   Connector and internal calls have no session and pass through.
+================================= */
+
+app.use("/api", requirePageAccess);
 
 /* =================================
    BANK NAMES (Banking upload dropdown)

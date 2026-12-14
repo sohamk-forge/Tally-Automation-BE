@@ -338,6 +338,12 @@ router.get("/onboarding", async (req, res) => {
             query += ` AND branch_id = $2`;
         }
 
+        // Branch-limited people see only their branches (set by the page check)
+        if (Array.isArray(req.branchScope)) {
+            values.push(req.branchScope);
+            query += ` AND branch_id = ANY($${values.length}::int[])`;
+        }
+
         // 5. Sort latest customers first
         query += ` ORDER BY id DESC`;
 
