@@ -14,6 +14,14 @@ async function main() {
 
         await attendanceQueue.waitUntilReady();
 
+        const serverInfo = await redisConnection.info("server");
+
+console.log(
+  serverInfo.match(/redis_version:([^\r\n]+)/)?.[0]
+);
+
+console.log("Redis port:", redisConnection.options.port);
+
         const redisStatus =
             await redisConnection.ping();
 
