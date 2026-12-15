@@ -119,6 +119,8 @@ export async function syncDailyAttendance({
 
     let lockAcquired = false;
     let transactionStarted = false;
+    let stateInitialized = false;
+    let destroyClient = false;
 
     try {
 
@@ -138,6 +140,32 @@ export async function syncDailyAttendance({
             };
         }
 
+        // Initialize attendance synchronization state
+await client.query(`
+    INSERT INTO app_test.attendance_sync_state (
+        company_id
+    )
+    VALUES ($1)
+
+    ON CONFLICT (company_id)
+    DO NOTHING
+`, [companyId]);
+
+stateInitialized = true;
+
+
+// Mark daily attendance synchronization as processing
+await client.query(`
+    UPDATE app_test.attendance_sync_state
+
+    SET
+        daily_sync_status = 'processing',
+        daily_last_attempt_at = NOW(),
+        daily_error_message = NULL,
+        updated_at = NOW()
+
+    WHERE company_id = $1
+`, [companyId]);
 
         // Pull daily IN/OUT records
         const response = await fetchAttendance({
@@ -393,7 +421,25 @@ export async function syncDailyAttendance({
 
             logsCreated++;
         }
+  
+        // Update daily attendance synchronization state
+await client.query(`
+    UPDATE app_test.attendance_sync_state
 
+    SET
+        daily_attendance_date = $2,
+        daily_last_synced_at = NOW(),
+        daily_sync_status = 'success',
+        daily_records_synced = $3,
+        daily_error_message = NULL,
+        updated_at = NOW()
+
+    WHERE company_id = $1
+`, [
+    companyId,
+    attendanceDate,
+    created + updated + unchanged
+]);
 
         await client.query("COMMIT");
 
@@ -419,28 +465,93 @@ export async function syncDailyAttendance({
 
     } catch (error) {
 
-        if (transactionStarted) {
-            await client.query("ROLLBACK");
-        }
-
-        throw error;
-
-    } finally {
+    // Rollback failed attendance transaction
+    if (transactionStarted) {
 
         try {
 
-            if (lockAcquired) {
-                await client.query(`
-                    SELECT pg_advisory_unlock(
-                        8241, $1::integer
-                    )
-                `, [companyId]);
-            }
+            await client.query("ROLLBACK");
 
-        } finally {
+            transactionStarted = false;
 
-            client.release();
+        } catch (rollbackError) {
 
+            destroyClient = true;
+
+            console.error(
+                "Daily attendance rollback failed:",
+                rollbackError.message
+            );
         }
     }
+
+    // Store daily synchronization failure
+    if (
+        lockAcquired &&
+        stateInitialized &&
+        !destroyClient
+    ) {
+
+        try {
+
+            await client.query(`
+                UPDATE app_test.attendance_sync_state
+
+                SET
+                    daily_sync_status = 'failed',
+                    daily_error_message = $2,
+                    updated_at = NOW()
+
+                WHERE company_id = $1
+            `, [
+                companyId,
+                String(
+                    error.message ||
+                    "Unknown daily synchronization error"
+                ).slice(0, 1000)
+            ]);
+
+        } catch (stateError) {
+
+            console.error(
+                "Failed to update daily sync state:",
+                stateError.message
+            );
+        }
+    }
+
+    throw error;
+
+} finally {
+
+    // Release attendance synchronization lock
+    if (lockAcquired && !destroyClient) {
+
+        try {
+
+            const unlockResult = await client.query(`
+                SELECT pg_advisory_unlock(
+                    8241, $1::integer
+                ) AS unlocked
+            `, [companyId]);
+
+            if (
+                unlockResult.rows[0].unlocked !== true
+            ) {
+                destroyClient = true;
+            }
+
+        } catch (unlockError) {
+
+            destroyClient = true;
+
+            console.error(
+                "Failed to release attendance lock:",
+                unlockError.message
+            );
+        }
+    }
+
+    client.release(destroyClient);
+}
 }

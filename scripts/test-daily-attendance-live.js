@@ -73,7 +73,7 @@ async function testLiveDailyAttendance() {
 
             companyId: 4,
 
-            date: "14/12/2026"
+            date: "15/12/2026"
 
         });
 
