@@ -498,19 +498,80 @@ await client.query(
 
 // Calculate progress
 
-let progressPercentage = 25;
+// Calculate progress using booking milestone weights
 
-if (isBookingPaid) {
-    progressPercentage = 50;
-}
+const progressBookingResult = await client.query(`
+    SELECT *
+    FROM ${DB_SCHEMA}.bookings
+    WHERE company_id = $1
+      AND id = $2
+`, [company_id, booking_id]);
 
-if (
-    ["allocated", "approved"].includes(
-        booking.allocation_status
+const progressBooking = progressBookingResult.rows[0];
+
+const progressGatePassResult = await client.query(`
+    SELECT id, status, gate_pass_no, issued_at
+    FROM ${DB_SCHEMA}.vehicle_gate_passes
+    WHERE company_id = $1
+      AND booking_id = $2
+`, [company_id, booking_id]);
+
+const progressGatePass =
+    progressGatePassResult.rows[0] || null;
+
+const progressAllocationStatus =
+    progressBooking.allocation_status || "pending";
+
+const progressIsAllocated = Boolean(
+    progressBooking.chassis_no &&
+    progressBooking.allocated_at &&
+    ["allocated", "approved", "delivered"].includes(
+        progressAllocationStatus
     )
-) {
-    progressPercentage = 75;
-}
+);
+
+const progressHandoverScheduled = Boolean(
+    progressIsAllocated &&
+    progressBooking.handover_scheduled_at
+);
+
+const progressAllocationApproved = Boolean(
+    progressBooking.allocation_approved_at &&
+    ["approved", "delivered"].includes(
+        progressAllocationStatus
+    )
+);
+
+const progressGatePassIssued = Boolean(
+    progressGatePass &&
+    progressGatePass.status === "issued" &&
+    progressGatePass.gate_pass_no &&
+    progressGatePass.issued_at
+);
+
+const progressIsDelivered = Boolean(
+    progressBooking.stage === "delivered" &&
+    progressBooking.delivered_at
+);
+
+const progressPaymentCompleted =
+    progressBooking.payment_type === "finance"
+        ? isFullyPaid && Boolean(
+            progressBooking.do_number &&
+            progressBooking.do_received_at
+        )
+        : isFullyPaid;
+
+const progressPercentage =
+    10 +
+    (isBookingPaid ? 10 : 0) +
+    (progressIsAllocated ? 20 : 0) +
+    (progressHandoverScheduled ? 10 : 0) +
+    (progressPaymentCompleted ? 10 : 0) +
+    (progressAllocationApproved ? 15 : 0) +
+    (progressGatePassIssued ? 15 : 0) +
+    (progressIsDelivered ? 10 : 0);
+
 
 const canAllocateVehicle =
     isBookingPaid &&
@@ -812,15 +873,32 @@ async function fetchReceipts(req, res) {
         const params = [companyId, userId];
 
         let query = `
-            SELECT
-                r.*,
-                c.customer_code,
-                c.name AS customer_name,
-                c.mobile,
-                b.total AS total_amount,
-                b.payment_type,
-                b.colour,
-                vm.name AS vehicle_model
+    SELECT
+        r.*,
+        c.customer_code,
+        c.name AS customer_name,
+        c.mobile,
+        b.total AS total_amount,
+        b.payment_type,
+        b.colour,
+        vm.name AS vehicle_model,
+
+        CASE
+            WHEN b.payment_type = 'finance'
+                THEN GREATEST(0, b.total - b.financed)
+            ELSE b.total
+        END AS required_customer_payment,
+
+        receipt_balance.paid_amount,
+
+        GREATEST(
+            0,
+            CASE
+                WHEN b.payment_type = 'finance'
+                    THEN GREATEST(0, b.total - b.financed)
+                ELSE b.total
+            END - receipt_balance.paid_amount
+        ) AS remaining_amount
 
             FROM ${DB_SCHEMA}.receipts r
 
@@ -835,6 +913,17 @@ async function fetchReceipts(req, res) {
             JOIN ${DB_SCHEMA}.vehicle_models vm
               ON vm.id = b.model_id
               AND vm.company_id = b.company_id
+
+              LEFT JOIN LATERAL (
+    SELECT
+        COALESCE(SUM(pr.amount), 0)::numeric(14,2)
+            AS paid_amount
+    FROM ${DB_SCHEMA}.receipts pr
+    WHERE pr.company_id = r.company_id
+      AND pr.booking_id = r.booking_id
+      AND pr.status = 'posted'
+      AND (pr.created_at, pr.id) <= (r.created_at, r.id)
+) receipt_balance ON TRUE
 
             WHERE r.company_id = $1
 
