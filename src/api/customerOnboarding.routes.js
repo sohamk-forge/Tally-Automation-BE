@@ -168,34 +168,6 @@ if (
       });
     }
 
-    // 9.1 Prevent concurrent registration of the same mobile
-await client.query(
-  `SELECT pg_advisory_xact_lock(
-    hashtext('customer-onboarding-mobile:' || $1::text),
-    hashtext($2::text)
-  )`,
-  [company_id, mobile]
-);
-
-// 9.2 Check duplicate mobile number within company
-const existingCustomer = await client.query(
-  `SELECT id
-   FROM ${DB_SCHEMA}.customers
-   WHERE company_id = $1
-   AND mobile = $2
-   LIMIT 1`,
-  [company_id, mobile]
-);
-
-if (existingCustomer.rowCount > 0) {
-  await client.query("ROLLBACK");
-
-  return res.status(409).json({
-    success: false,
-    message: "A customer with this mobile number already exists"
-  });
-}
-
     // 10. Generate customer sequence number
     const year = Number(
       new Intl.DateTimeFormat("en-IN", {
