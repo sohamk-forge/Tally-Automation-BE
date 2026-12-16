@@ -112,23 +112,19 @@ export async function overrideAttendance({
         }
 
 
-        // Temporary admin authorization for testing
+        
         const member = memberResult.rows[0];
 
-        if (
-            member.role !== "admin" ||
-            member.is_it_team
-        ) {
-
-            throw new Error(
-                "User is not authorized to override attendance"
-            );
-        }
+        if (member.is_it_team) {
+    throw new Error(
+        "User is not authorized to override attendance"
+    );
+}
 
 
         // Validate employee
         const employeeResult = await client.query(`
-            SELECT id, name, is_active
+            SELECT id, name, is_active , branch_id, mapping_status
             FROM app_test.employees
             WHERE company_id = $1
               AND id = $2
@@ -146,7 +142,51 @@ export async function overrideAttendance({
 
             throw new Error("Employee is inactive");
         }
+        
+        const employee = employeeResult.rows[0];
 
+const access = await client.query(`
+    SELECT 1
+    FROM app_test.member_roles mr
+
+    JOIN app_test.roles r
+        ON r.company_id = mr.company_id
+        AND r.id = mr.role_id
+
+    WHERE mr.company_id = $1
+        AND mr.user_id = $2
+        AND mr.revoked_at IS NULL
+        AND r.is_active = true
+
+        AND (
+            (
+                r.key = 'admin'
+                AND mr.branch_id IS NULL
+            )
+            OR
+            (
+                r.key = 'manager'
+                AND $3::integer IS NOT NULL
+                AND $4::text = 'mapped'
+                AND (
+                    mr.branch_id IS NULL
+                    OR mr.branch_id = $3
+                )
+            )
+        )
+    LIMIT 1
+`, [
+    companyId,
+    performedBy,
+    employee.branch_id,
+    employee.mapping_status
+]);
+
+if (!access.rowCount) {
+    throw new Error(
+        "User is not authorized to override attendance"
+    );
+}
 
         // Get previous attendance
         const existingResult = await client.query(`
