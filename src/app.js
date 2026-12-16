@@ -245,6 +245,8 @@ import vehicleGatePassesRoutes from "./api/vehicleGatePasses.routes.js";
 
 import employeesRoutes from "./api/employees.routes.js";
 
+import staffRoutes from "./api/staff.routes.js";
+
 import itTeamRoutes from "./api/itTeam.routes.js";
 
 import invitesRoutes
@@ -784,6 +786,12 @@ app.use(
   "/api/employees",
   ...requireSessionAndCompany(),
   employeesRoutes
+);
+
+app.use(
+  "/api/staff",
+  ...requireSessionAndCompany(),
+  staffRoutes
 );
 
 app.use(
