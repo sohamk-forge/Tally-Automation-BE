@@ -378,28 +378,72 @@ export async function removeAttendanceOverride({
         `, [companyId]);
 
 
-        // Validate manager authorization
-        const memberResult = await client.query(`
-            SELECT role, is_it_team
-            FROM app_test.company_members
-            WHERE company_id = $1
-              AND user_id = $2
-        `, [
-            companyId,
-            performedBy
-        ]);
+        // Validate employee
+const employeeResult = await client.query(`
+    SELECT id, branch_id, mapping_status
+    FROM app_test.employees
+    WHERE company_id = $1
+    AND id = $2
+`, [companyId, employeeId]);
 
-        const member = memberResult.rows[0];
+if (!employeeResult.rowCount) {
+    throw new Error("Employee not found");
+}
 
-        if (
-            !member ||
-            member.role !== "admin" ||
-            member.is_it_team
-        ) {
-            throw new Error(
-                "User is not authorized to remove attendance override"
-            );
-        }
+const employee = employeeResult.rows[0];
+
+// Validate company and branch authorization
+const access = await client.query(`
+
+    SELECT 1
+
+    FROM app_test.member_roles mr
+
+    JOIN app_test.roles r
+        ON r.company_id = mr.company_id
+        AND r.id = mr.role_id
+
+    JOIN app_test.company_members cm
+        ON cm.company_id = mr.company_id
+        AND cm.user_id = mr.user_id
+
+    WHERE mr.company_id = $1
+        AND mr.user_id = $2
+        AND mr.revoked_at IS NULL
+        AND r.is_active = true
+        AND cm.is_it_team = false
+
+        AND (
+            (
+                r.key = 'admin'
+                AND mr.branch_id IS NULL
+            )
+            OR
+            (
+                r.key = 'manager'
+                AND $3::integer IS NOT NULL
+                AND $4::text = 'mapped'
+                AND (
+                    mr.branch_id IS NULL
+                    OR mr.branch_id = $3
+                )
+            )
+        )
+
+    LIMIT 1
+
+`, [
+    companyId,
+    performedBy,
+    employee.branch_id,
+    employee.mapping_status
+]);
+
+if (!access.rowCount) {
+    throw new Error(
+        "User is not authorized to remove attendance override"
+    );
+}
 
 
         // Find existing attendance record

@@ -14,7 +14,8 @@ import {
 } from "../services/attendanceFreshness.service.js";
 
 import {
-    overrideAttendance
+    overrideAttendance,
+    removeAttendanceOverride
 } from "../services/attendanceOverride.service.js";
 
 const router = express.Router();
@@ -329,6 +330,140 @@ router.post("/override", async (req, res) => {
         return res.status(500).json({
             success: false,
             message: "Failed to override attendance"
+        });
+    }
+});
+
+// POST /api/attendance/override/remove
+router.post("/override/remove", async (req, res) => {
+
+    try {
+
+        const {
+            company_id,
+            employee_id,
+            attendance_date,
+            reason
+        } = req.body ?? {};
+
+        const companyId = parseId(company_id);
+        const employeeId = parseId(employee_id);
+
+        // 1. Validate IDs
+        if (!companyId || !employeeId) {
+
+            return res.status(400).json({
+                success: false,
+                message:
+                    "Valid company_id and employee_id are required"
+            });
+        }
+
+        // 2. Validate reason
+        if (
+            typeof reason !== "string" ||
+            !reason.trim()
+        ) {
+
+            return res.status(400).json({
+                success: false,
+                message:
+                    "Override removal reason is required"
+            });
+        }
+
+        // 3. Validate authenticated user
+        const userId = await authorize(
+            req,
+            res,
+            companyId
+        );
+
+        if (!userId) return;
+
+        // 4. Get today's attendance date
+        const dateResult = await pool.query(`
+            SELECT (
+                (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+            )::text AS today
+        `);
+
+        const today = dateResult.rows[0].today;
+
+        const attendanceDate =
+            attendance_date ?? today;
+
+        // 5. Validate attendance date
+        if (attendanceDate !== today) {
+
+            return res.status(400).json({
+                success: false,
+                message:
+                    "Attendance override removal is allowed only for today"
+            });
+        }
+
+        // 6. Execute existing service
+        const result = await removeAttendanceOverride({
+
+            pool,
+
+            companyId,
+
+            employeeId,
+
+            attendanceDate,
+
+            reason: reason.trim(),
+
+            performedBy: userId
+
+        });
+
+        return res.status(200).json({
+    ...result,
+    data: {
+        ...result.data,
+        attendance_date: attendanceDate
+    }
+    });
+
+    } catch (error) {
+
+        const errorStatuses = {
+
+            "Employee not found": 404,
+
+            "Attendance record not found": 404,
+
+            "No active manual attendance override": 409,
+
+            "User is not authorized to remove attendance override": 403,
+
+            "Override removal reason is required": 400
+
+        };
+
+        const statusCode =
+            errorStatuses[error.message];
+
+        if (statusCode) {
+
+            return res.status(statusCode).json({
+                success: false,
+                message: error.message
+            });
+        }
+
+        console.error(
+            "[Attendance Override Removal]",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            message:
+                "Failed to remove attendance override"
         });
     }
 });
