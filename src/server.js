@@ -4,18 +4,45 @@ import app from "./app.js";
 import pool from "./db/index.js";
 import { resumeExtractionJobs } from "./services/statementExtraction.js";
 import { backfillGroupKeyEmbeddings } from "./services/ledgerEmbedding.js";
+import { startAttendanceScheduler } from "./schedulers/attendance.scheduler.js";
+import { startAttendanceWorker } from "./workers/attendance.worker.js";
+import { attendanceQueue } from "./queues/attendance.queue.js";
+
+
+let attendanceWorkerInstance = null;
+let shuttingDown = false;
+
+async function initializeAttendance() {
+
+  if (process.env.ENABLE_ATTENDANCE_SYNC !== "true") {
+    console.log("[Attendance] Disabled");
+    return;
+  }
+
+  await startAttendanceScheduler();
+
+  if (shuttingDown) return;
+
+  attendanceWorkerInstance = startAttendanceWorker({
+    pool,
+  });
+}
 
 const PORT = process.env.PORT || 5001;
 
 const server = app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
   resumeExtractionJobs();
+  initializeAttendance().catch((err) => {
+  console.error(
+    "[Attendance] Startup failed:",
+    err.message
+  );
+});
   backfillGroupKeyEmbeddings().catch((err) =>
     console.error("group key embedding backfill failed:", err.message)
   );
 });
-
-let shuttingDown = false;
 
 async function closeDbPool() {
   try {
@@ -46,6 +73,20 @@ function shutdown(signal) {
 
     // Close DB connections cleanly so the server doesn't keep orphaned
     // backends around after every restart.
+    try {
+  if (attendanceWorkerInstance) {
+    await attendanceWorkerInstance.worker.close();
+    await attendanceWorkerInstance.connection.quit();
+  }
+
+  await attendanceQueue.close();
+
+} catch (err) {
+  console.error(
+    "[Attendance] Shutdown failed:",
+    err.message
+  );
+}
     await closeDbPool();
     process.exit(error ? 1 : 0);
   });

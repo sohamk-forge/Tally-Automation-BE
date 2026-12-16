@@ -1,5 +1,5 @@
 import { Worker } from "bullmq";
-import IORedis from "ioredis";
+import { redisConnection } from "../config/redis.js";
 
 import { ATTENDANCE_QUEUE_NAME } from "../queues/attendance.queue.js";
 
@@ -118,18 +118,9 @@ export function startAttendanceWorker({ pool }) {
     throw new Error("Invalid database connection pool");
   }
 
-  const redisOptions = {
-    maxRetriesPerRequest: null,
-  };
-
-  const connection = process.env.REDIS_URL
-    ? new IORedis(process.env.REDIS_URL, redisOptions)
-    : new IORedis({
-        host: process.env.REDIS_HOST || "127.0.0.1",
-        port: Number(process.env.REDIS_PORT || 6379),
-        password: process.env.REDIS_PASSWORD || undefined,
-        ...redisOptions,
-      });
+  const connection = redisConnection.duplicate({
+  maxRetriesPerRequest: null,
+  });
 
   const worker = new Worker(
     ATTENDANCE_QUEUE_NAME,
