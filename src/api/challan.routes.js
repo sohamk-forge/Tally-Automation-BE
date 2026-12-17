@@ -75,6 +75,47 @@ function errRes(res, status, message, details) {
   });
 }
 
+function formatChallanResponse(challan) {
+  const isDeliveryChallan =
+    (String(challan.challan_type || "").trim() ||
+      "Delivery Challan").toLowerCase() === "delivery challan";
+
+  if (!isDeliveryChallan) return challan;
+
+  const {
+    sub_total,
+    grand_total,
+    total_cgst,
+    total_sgst,
+    total_igst,
+    total_tax,
+    items,
+    ...details
+  } = challan;
+
+  return {
+    ...details,
+    ...(Array.isArray(items) && {
+      items: items.map((item) => {
+        const {
+          hsn_code,
+          rate,
+          gst_rate,
+          discount_percent,
+          taxable_amount,
+          cgst_amount,
+          sgst_amount,
+          igst_amount,
+          line_total,
+          ...itemDetails
+        } = item;
+
+        return itemDetails;
+      })
+    })
+  };
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /api/v1/challan/next-number?company_id=1
 //
@@ -251,6 +292,19 @@ async function handleUpdate(req, res) {
     return errRes(res, 400, "items[] array with at least one item is required");
   }
 
+  const isDeliveryChallan =
+  (String(challan_type || "").trim() || "Delivery Challan")
+    .toLowerCase() === "delivery challan";
+
+const challanItems = isDeliveryChallan
+  ? items.map((item) => ({
+      item_name: item.item_name,
+      qty: item.qty,
+      godown_name: item.godown_name,
+      narration: item.narration
+    }))
+  : items;
+
   try {
     const challan = await updateChallan(Number(challan_id), Number(company_id), {
       challan_date,
@@ -263,15 +317,40 @@ async function handleUpdate(req, res) {
       movement_type,
       delivery_person_id,
       site_id,
-      items,
+      items: challanItems,
     });
 
     if (!challan) return errRes(res, 404, "Challan not found");
 
-    return ok(res, 200, {
-      message: `Challan ${challan.challan_number} updated successfully`,
-      data:    challan,
-    });
+    let responseData = challan;
+
+if (isDeliveryChallan) {
+  const {
+    sub_total,
+    grand_total,
+    total_cgst,
+    total_sgst,
+    total_igst,
+    total_tax,
+    ...challanDetails
+  } = challan;
+
+  responseData = {
+    ...challanDetails,
+    items: challan.items.map((item) => ({
+      id: item.id,
+      challan_id: item.challan_id,
+      item_name: item.item_name,
+      qty: item.qty,
+      sort_order: item.sort_order
+    }))
+  };
+}
+
+return ok(res, 200, {
+  message: `Challan ${challan.challan_number} updated successfully`,
+  data: responseData
+});
   } catch (err) {
     console.error("[Challan] update:", err.message);
     return errRes(res, 500, err.message);
@@ -295,7 +374,10 @@ async function handleList(req, res) {
       customer_name,
     });
 
-    return ok(res, 200, { count: challans.length, data: challans });
+    return ok(res, 200, {
+  count: challans.length,
+  data: challans.map(formatChallanResponse)
+});
   } catch (err) {
     console.error("[Challan] list:", err.message);
     return errRes(res, 500, err.message);
@@ -316,7 +398,9 @@ async function handleGet(req, res) {
     const challan = await getChallanById(Number(challan_id), Number(company_id));
     if (!challan) return errRes(res, 404, "Challan not found");
 
-    return ok(res, 200, { data: challan });
+    return ok(res, 200, {
+  data: formatChallanResponse(challan)
+});
   } catch (err) {
     console.error("[Challan] get:", err.message);
     return errRes(res, 500, err.message);
@@ -345,7 +429,7 @@ async function handleUpdateStatus(req, res) {
 
     return ok(res, 200, {
       message: `Challan status updated to ${updated.status}`,
-      data:    updated,
+     data: formatChallanResponse(updated),
     });
   } catch (err) {
     console.error("[Challan] update_status:", err.message);
@@ -395,7 +479,10 @@ router.get("/all", async (req, res) => {
       customer_name,
     });
 
-    return ok(res, 200, { count: challans.length, data: challans });
+   return ok(res, 200, {
+  count: challans.length,
+  data: challans.map(formatChallanResponse)
+});
   } catch (err) {
     console.error("[Challan] GET all:", err.message);
     return errRes(res, 500, err.message);
@@ -414,7 +501,9 @@ router.get("/:id", async (req, res) => {
     const challan = await getChallanById(Number(req.params.id), Number(company_id));
     if (!challan) return errRes(res, 404, "Challan not found");
 
-    return ok(res, 200, { data: challan });
+   return ok(res, 200, {
+    data: formatChallanResponse(challan)
+  });
   } catch (err) {
     console.error("[Challan] GET by id:", err.message);
     return errRes(res, 500, err.message);
