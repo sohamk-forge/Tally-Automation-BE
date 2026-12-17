@@ -243,6 +243,40 @@ function buildItemRows(items = [], gstEnabled = true) {
     .join("");
 }
 
+function buildQuantityOnlyTable(items = []) {
+  return `
+    <table class="items">
+      <colgroup>
+        <col style="width:10%">
+        <col style="width:70%">
+        <col style="width:20%">
+      </colgroup>
+
+      <thead>
+        <tr>
+          <th>SN</th>
+          <th>Description of Goods</th>
+          <th class="num">Quantity</th>
+        </tr>
+      </thead>
+
+      <tbody>
+        ${items.map((it, idx) => `
+          <tr>
+            <td>${idx + 1}</td>
+            <td>${esc(it.item_name)}</td>
+            <td class="num">${formatQty(it.qty)}</td>
+          </tr>
+        `).join("") || `
+          <tr>
+            <td colspan="3">No items</td>
+          </tr>
+        `}
+      </tbody>
+    </table>
+  `;
+}
+
 function buildHtml(challan) {
   const {
     challan_number,
@@ -266,6 +300,7 @@ function buildHtml(challan) {
 
   const gstEnabled = challan.gst_enabled ?? true;
   const docTitle    = (challan_type || "Delivery Challan").toUpperCase();
+  const quantityOnly = docTitle === "DELIVERY CHALLAN";
   const movementTag = formatMovementType(movement_type);
 
   let subTotal = 0, totalDiscount = 0, totalGst = 0, grandTotal = 0;
@@ -365,7 +400,7 @@ function buildHtml(challan) {
         ${customer_gstin ? `<div class="muted-line">GSTIN: ${esc(customer_gstin)}</div>` : ""}
       </div>
 
-     
+      ${quantityOnly ? buildQuantityOnlyTable(items) : `
 
       <table class="items">
         <colgroup>
@@ -385,10 +420,11 @@ function buildHtml(challan) {
         <tbody>${buildItemRows(items, gstEnabled) || `<tr><td colspan="${gstEnabled ? 8 : 7}" style="text-align:center;color:#9ca3af;padding:16px;">No items</td></tr>`}</tbody>
       </table>
 
+
       <table class="totals-table">
         <tr><td class="label">Subtotal</td><td class="value">${money(subTotal)}</td></tr>
         ${totalDiscount > 0 ? `<tr><td class="label">Discount</td><td class="value">- ${money(totalDiscount)}</td></tr>` : ""}
-        ${gstEnabled ? (
+        ${gstEnabled && docTitle !== "DELIVERY CHALLAN" ? (
           !isInterstate ? `
           <tr><td class="label">CGST</td><td class="value">${money(totalGst / 2)}</td></tr>
           <tr><td class="label">SGST</td><td class="value">${money(totalGst / 2)}</td></tr>
@@ -398,6 +434,8 @@ function buildHtml(challan) {
         ) : ""}
         <tr class="grand-row"><td>Total</td><td class="value">${money(grandTotal)}</td></tr>
       </table>
+
+      `}
 
       ${narration ? `<div class="narration-block"><strong>Narration:</strong> ${esc(narration)}</div>` : ""}
 
