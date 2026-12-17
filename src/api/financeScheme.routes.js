@@ -35,8 +35,7 @@ router.post("/", async (req, res) => {
             max_tenure_months,
             processing_fee_pct = 0,
             start_date,
-            end_date,
-            do_number
+            end_date
         } = req.body;
 
         // 1. Validate company ID
@@ -71,17 +70,6 @@ router.post("/", async (req, res) => {
                 message: "Scheme name is required"
             });
         }
-
-        // Validate DO number
-        if (
-            typeof do_number !== "string" ||
-            !do_number.trim()
-        ) {
-          return res.status(400).json({
-         success: false,
-         message: "DO number is required"
-        });
-      }
 
         // 4. Validate interest rate
         if (
@@ -223,12 +211,11 @@ const result = await pool.query(
         processing_fee_pct,
         start_date,
         end_date,
-        created_by,
-        do_number
+        created_by
     )
     VALUES (
         $1, $2, $3, $4, $5,
-        $6, $7, $8, $9, $10
+        $6, $7, $8, $9
     )
     RETURNING *`,
     [
@@ -240,8 +227,7 @@ const result = await pool.query(
         processing_fee_pct,
         start_date,
         end_date,
-        createdBy,
-        do_number.trim()
+        createdBy
     ]
 );
 

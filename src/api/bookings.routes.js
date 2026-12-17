@@ -1662,7 +1662,10 @@ router.patch("/:booking_id/do-received", async (req, res) => {
 
         if (booking.do_received_at) {
 
-            if (booking.do_number === doNumber) {
+            if (
+                cleanText(booking.do_number)?.toLowerCase() ===
+               doNumber.toLowerCase()
+            ) {
 
                 await client.query("COMMIT");
 
@@ -1785,27 +1788,38 @@ router.patch("/:booking_id/do-received", async (req, res) => {
 
     } catch (error) {
 
-        if (client) {
-            await client.query("ROLLBACK")
-                .catch(console.error);
-        }
-
-        console.error(
-            "DO received API error:",
-            error
-        );
-
-        return res.status(500).json({
-            success: false,
-            message: "Failed to confirm DO received"
-        });
-
-    } finally {
-
-        if (client) {
-            client.release();
-        }
+    if (client) {
+        await client.query("ROLLBACK")
+            .catch(console.error);
     }
+
+    // Prevent duplicate DO numbers
+    if (
+        error.code === "23505" &&
+        error.constraint === "bookings_company_do_number_uidx"
+    ) {
+        return res.status(409).json({
+            success: false,
+            message: "DO number is already assigned to another booking"
+        });
+    }
+
+    console.error(
+        "DO received API error:",
+        error
+    );
+
+    return res.status(500).json({
+        success: false,
+        message: "Failed to confirm DO received"
+    });
+
+} finally {
+
+    if (client) {
+        client.release();
+    }
+}
 });
 
 
