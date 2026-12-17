@@ -149,6 +149,19 @@ async function handleCreate(req, res) {
     return errRes(res, 400, "items[] array with at least one item is required");
   }
 
+  const isDeliveryChallan =
+  (String(challan_type || "").trim() || "Delivery Challan")
+    .toLowerCase() === "delivery challan";
+
+const challanItems = isDeliveryChallan
+  ? items.map((item) => ({
+      item_name: item.item_name,
+      qty: item.qty,
+      godown_name: item.godown_name,
+      narration: item.narration
+    }))
+  : items;
+
   try {
     const challan = await createChallan({
       company_id: Number(company_id),
@@ -163,13 +176,38 @@ async function handleCreate(req, res) {
       movement_type,
       delivery_person_id,
       site_id,
-      items,
+      items: challanItems,
     });
 
-    return ok(res, 201, {
-      message: `Challan ${challan.challan_number} created successfully`,
-      data:    challan,
-    });
+   let responseData = challan;
+
+if (isDeliveryChallan) {
+  const {
+    sub_total,
+    grand_total,
+    total_cgst,
+    total_sgst,
+    total_igst,
+    total_tax,
+    ...challanDetails
+  } = challan;
+
+  responseData = {
+    ...challanDetails,
+    items: challan.items.map((item) => ({
+      id: item.id,
+      challan_id: item.challan_id,
+      item_name: item.item_name,
+      qty: item.qty,
+      sort_order: item.sort_order
+    }))
+  };
+}
+
+return ok(res, 201, {
+  message: `Challan ${challan.challan_number} created successfully`,
+  data: responseData
+});
   } catch (err) {
     console.error("[Challan] create:", err.message);
     return errRes(res, 500, err.message);
