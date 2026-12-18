@@ -1693,7 +1693,10 @@ router.patch("/:booking_id/do-received", async (req, res) => {
             "payment_completed",
             "do_received",
             "allocated",
-            "handover_scheduled"
+            "handover_scheduled",
+            "allocation_approved",
+            "gate_pass_issued",
+            "delivered"
         ];
 
         if (!allowedStages.includes(booking.stage)) {
@@ -1937,7 +1940,12 @@ router.get("/allocation-pending", async (req, res) => {
                         THEN 'owner_approved'
 
                     WHEN b.payment_type = 'finance'
-                        THEN 'finance_do_received'
+                       AND b.do_received_at IS NOT NULL
+                       AND NULLIF(TRIM(b.do_number), '') IS NOT NULL
+                       THEN 'finance_do_received'
+
+                    WHEN b.payment_type = 'finance'
+                    THEN 'finance_do_pending'
 
                     WHEN b.payment_type = 'cash'
                         THEN 'cash_booking_paid'
@@ -2037,17 +2045,11 @@ router.get("/allocation-pending", async (req, res) => {
 
                 -- Regular finance booking
 
-                (
+               (
     b.payment_type = 'finance'
 
     AND COALESCE(p.total_paid, 0)
         >= GREATEST(b.total - b.financed, 0)
-
-    AND b.do_received_at IS NOT NULL
-
-    AND NULLIF(
-        TRIM(b.do_number), ''
-    ) IS NOT NULL
 )
             )
 
@@ -2660,11 +2662,9 @@ router.patch("/:booking_id/allocate", async (req, res) => {
                           totalAmount - toPaise(booking.financed)
         );
 
-        const isFinanceEligible =
-        booking.payment_type === "finance" &&
-       totalPaid >= requiredDownPayment &&
-       Boolean(booking.do_received_at) &&
-       Boolean(cleanText(booking.do_number));
+       const isFinanceEligible =
+    booking.payment_type === "finance" &&
+    totalPaid >= requiredDownPayment;
 
 
         if (
@@ -2675,7 +2675,7 @@ router.patch("/:booking_id/allocate", async (req, res) => {
 
             fail(
                 409,
-                "Booking payment or finance down payment and DO confirmation is required"
+                "Booking payment or finance down payment is required"
             );
         }
 
@@ -2694,7 +2694,12 @@ router.patch("/:booking_id/allocate", async (req, res) => {
 
         } else {
 
-            allocationSource = "finance_do_received";
+           allocationSource =
+          booking.do_received_at &&
+          cleanText(booking.do_number)
+        ? "finance_do_received"
+        : "finance_do_pending";
+
         }
 
 
@@ -2776,17 +2781,11 @@ router.patch("/:booking_id/allocate", async (req, res) => {
                     OR
 
                     (
-                       b.payment_type = 'finance'
+    b.payment_type = 'finance'
 
-                     AND COALESCE(p.total_paid, 0)
-                       >= GREATEST(b.total - b.financed, 0)
-
-                      AND b.do_received_at IS NOT NULL
-
-                     AND NULLIF(
-                      TRIM(b.do_number), ''
-                      ) IS NOT NULL
-                   )
+    AND COALESCE(p.total_paid, 0)
+        >= GREATEST(b.total - b.financed, 0)
+)
                 )
 
                 ORDER BY
@@ -3204,18 +3203,6 @@ router.patch("/:booking_id/schedule-handover", async (req, res) => {
             );
         }
 
-        // 11. Validate finance DO
-
-        if (
-            booking.payment_type === "finance" &&
-            (!booking.do_number || !booking.do_received_at)
-        ) {
-            fail(
-                409,
-                "Finance DO confirmation is required before handover"
-            );
-        }
-
         // 12. Validate overdue cash payment
 
         if (
@@ -3512,39 +3499,30 @@ router.patch("/:booking_id/approve-allocation", async (req, res) => {
 
         // 13. Validate finance payment
 
-        else if (booking.payment_type === "finance") {
+        // 13. Validate finance payment
 
-            if (
-                !booking.do_number ||
-                !booking.do_received_at
-            ) {
-                fail(
-                    409,
-                    "Finance DO confirmation is required"
-                );
-            }
+else if (booking.payment_type === "finance") {
 
-            const financedAmount = toPaise(
-                booking.financed || 0
-            );
+    const financedAmount = toPaise(
+        booking.financed || 0
+    );
 
-            const requiredDownPayment = Math.max(
-                0,
-                totalAmount - financedAmount
-            );
+    const requiredDownPayment = Math.max(
+        0,
+        totalAmount - financedAmount
+    );
 
-            if (totalPaid < requiredDownPayment) {
-                fail(
-                    409,
-                    "Finance down payment is incomplete"
-                );
-            }
-        }
+    if (totalPaid < requiredDownPayment) {
+        fail(
+            409,
+            "Finance down payment is incomplete"
+        );
+    }
+}
 
-        else {
-            fail(409, "Invalid booking payment type");
-        }
-
+else {
+    fail(409, "Invalid booking payment type");
+}
         // 14. Update allocation approval
 
         const updated = await client.query(`

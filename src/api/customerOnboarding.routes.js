@@ -462,6 +462,9 @@ router.get("/:customer_id", async (req, res) => {
                 b.finance_scheme_id,
                 fs.bank_name,
                 fs.scheme_name
+                b.do_number,
+                b.do_received_at,
+                b.do_received_by
 
             FROM ${DB_SCHEMA}.bookings b
 

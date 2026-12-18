@@ -216,11 +216,11 @@ router.post("/", async (req, res) => {
 
         // 11. Validate booking payment type
 
-        if (booking.payment_type !== "cash") {
-            fail(400,
-                "Finance payments are not supported yet"
-            );
-        }
+       // 11. Validate booking payment type
+
+if (!["cash", "finance"].includes(booking.payment_type)) {
+    fail(400, "Invalid booking payment type");
+}
 
        // 12. Validate booking stage
 
@@ -228,6 +228,7 @@ const allowedPaymentStages = [
     "booked",
     "booking_paid",
     "payment_completed",
+    "do_received",
     "allocated",
     "handover_scheduled"
 ];
@@ -294,9 +295,26 @@ if (
     fail(409, "Invalid stored payment details");
 }
 
+const financedAmount =
+    booking.payment_type === "finance"
+        ? toPaise(booking.financed)
+        : 0;
+
+if (
+    financedAmount === null ||
+    financedAmount > totalAmount
+) {
+    fail(409, "Invalid financed amount");
+}
+
+const requiredPayment = Math.max(
+    0,
+    totalAmount - financedAmount
+);
+
 const remainingAmount = Math.max(
     0,
-    totalAmount - totalPaid
+    requiredPayment - totalPaid
 );
 
 const availableAmount = Math.max(
@@ -406,7 +424,7 @@ const updatedPaid = totalPaid + amountPaise;
 
 const updatedRemaining = Math.max(
     0,
-    totalAmount - updatedPaid
+    requiredPayment - updatedPaid
 );
 
 const isBookingPaid =
@@ -443,9 +461,12 @@ if (earlyPaymentStages.includes(booking.stage)) {
 // Preserve allocation and handover stages
 // when receiving additional payments.
 
-if (isFullyPaid && totalPaid < totalAmount) {
+if (isFullyPaid && totalPaid < requiredPayment) {
 
-    eventNote = "Full cash payment received";
+    eventNote =
+        booking.payment_type === "finance"
+            ? "Finance down payment completed"
+            : "Full cash payment received";
 
 } else if (
     isBookingPaid &&
