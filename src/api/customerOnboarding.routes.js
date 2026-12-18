@@ -458,13 +458,21 @@ router.get("/:customer_id", async (req, res) => {
                 b.financed,
                 b.tenure,
                 b.rate,
-                b.stage,
-                b.finance_scheme_id,
-                b.do_number,
-                b.do_received_at,
-                b.do_received_by,
-                fs.bank_name,
-                fs.scheme_name
+               b.stage,
+b.finance_scheme_id,
+b.do_number,
+b.do_received_at,
+b.do_received_by,
+
+COALESCE(
+    NULLIF(TRIM(b.finance_snapshot->>'bank_name'), ''),
+    fs.bank_name
+) AS bank_name,
+
+COALESCE(
+    NULLIF(TRIM(b.finance_snapshot->>'scheme_name'), ''),
+    fs.scheme_name
+) AS scheme_name
                
 
             FROM ${DB_SCHEMA}.bookings b

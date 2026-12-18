@@ -575,13 +575,7 @@ const progressIsDelivered = Boolean(
     progressBooking.delivered_at
 );
 
-const progressPaymentCompleted =
-    progressBooking.payment_type === "finance"
-        ? isFullyPaid && Boolean(
-            progressBooking.do_number &&
-            progressBooking.do_received_at
-        )
-        : isFullyPaid;
+const progressPaymentCompleted = isFullyPaid;
 
 const progressPercentage =
     10 +
@@ -594,11 +588,36 @@ const progressPercentage =
     (progressIsDelivered ? 10 : 0);
 
 
+const isOwnerApproved =
+    booking.owner_request_status === "approved";
+
+const isCashEligible =
+    booking.payment_type === "cash" &&
+    isBookingPaid;
+
+const isFinanceEligible =
+    booking.payment_type === "finance" &&
+    updatedPaid >= requiredPayment;
+
 const canAllocateVehicle =
-    isBookingPaid &&
+    (isOwnerApproved ||
+        isCashEligible ||
+        isFinanceEligible) &&
+
     ["pending", "released"].includes(
         booking.allocation_status
     ) &&
+
+    !booking.allocated_at &&
+    !booking.delivered_at &&
+
+    [
+        "booked",
+        "booking_paid",
+        "payment_completed",
+        "do_received"
+    ].includes(currentStage) &&
+
     ["not_applicable", "approved"].includes(
         booking.exchange_status
     );
@@ -738,7 +757,15 @@ router.get("/customer-payments", async (req, res) => {
                 c.customer_code,
                 c.name AS customer_name,
                 b.id AS booking_id,
-                b.total AS total_amount,
+b.payment_type,
+b.total AS total_amount,
+b.financed AS financed_amount,
+
+CASE
+    WHEN b.payment_type = 'finance'
+        THEN GREATEST(b.total - b.financed, 0)
+    ELSE b.total
+END AS required_customer_payment,
 
 b.booking_amount,
 
@@ -755,7 +782,11 @@ COALESCE(p.total_paid, 0)
     AS total_paid,
 
 GREATEST(
-    b.total - COALESCE(p.total_paid, 0),
+    CASE
+        WHEN b.payment_type = 'finance'
+            THEN GREATEST(b.total - b.financed, 0)
+        ELSE b.total
+    END - COALESCE(p.total_paid, 0),
     0
 ) AS remaining_amount,
 
@@ -765,7 +796,12 @@ GREATEST(
 ) AS booking_paid,
 
 (
-    COALESCE(p.total_paid, 0) >= b.total
+    COALESCE(p.total_paid, 0) >=
+        CASE
+            WHEN b.payment_type = 'finance'
+                THEN GREATEST(b.total - b.financed, 0)
+            ELSE b.total
+        END
 ) AS payment_completed
 
             FROM ${DB_SCHEMA}.bookings b
@@ -792,7 +828,7 @@ GREATEST(
                 AND p.company_id = b.company_id
 
             WHERE b.company_id = $1
-                AND b.payment_type = 'cash'
+    AND b.payment_type IN ('cash', 'finance')
 
             AND EXISTS (
                 SELECT 1

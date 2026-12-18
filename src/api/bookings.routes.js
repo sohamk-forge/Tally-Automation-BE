@@ -1902,21 +1902,35 @@ router.get("/allocation-pending", async (req, res) => {
                 COALESCE(p.total_paid, 0)
                     AS total_paid,
 
-                GREATEST(
-                    b.total - COALESCE(p.total_paid, 0),
-                    0
-                ) AS remaining_amount,
+                CASE
+    WHEN b.payment_type = 'finance'
+        THEN GREATEST(b.total - b.financed, 0)
+    ELSE b.total
+END AS required_customer_payment,
 
-                (
-                    COALESCE(p.total_paid, 0)
-                        >= b.booking_amount
-                    AND COALESCE(p.total_paid, 0) > 0
-                ) AS booking_paid,
+GREATEST(
+    CASE
+        WHEN b.payment_type = 'finance'
+            THEN GREATEST(b.total - b.financed, 0)
+        ELSE b.total
+    END - COALESCE(p.total_paid, 0),
+    0
+) AS remaining_amount,
 
-                (
-                    COALESCE(p.total_paid, 0)
-                        >= b.total
-                ) AS payment_completed,
+(
+    COALESCE(p.total_paid, 0)
+        >= b.booking_amount
+    AND COALESCE(p.total_paid, 0) > 0
+) AS booking_paid,
+
+(
+    COALESCE(p.total_paid, 0) >=
+        CASE
+            WHEN b.payment_type = 'finance'
+                THEN GREATEST(b.total - b.financed, 0)
+            ELSE b.total
+        END
+) AS payment_completed,
 
                 b.stage,
                 b.allocation_status,
@@ -2638,13 +2652,30 @@ router.patch("/:booking_id/allocate", async (req, res) => {
             booking.booking_amount
         );
 
-        const remainingAmount = Math.max(
-            0,
-            totalAmount - totalPaid
-        );
+       const financedAmount =
+    booking.payment_type === "finance"
+        ? toPaise(booking.financed)
+        : 0;
 
-        const isFullyPaid =
-            remainingAmount === 0;
+if (
+    financedAmount === null ||
+    financedAmount > totalAmount
+) {
+    fail(409, "Invalid financed amount");
+}
+
+const requiredCustomerPayment = Math.max(
+    0,
+    totalAmount - financedAmount
+);
+
+const remainingAmount = Math.max(
+    0,
+    requiredCustomerPayment - totalPaid
+);
+
+const isFullyPaid =
+    remainingAmount === 0;
 
 
         // 13. Determine allocation eligibility
@@ -2657,10 +2688,10 @@ router.patch("/:booking_id/allocate", async (req, res) => {
             totalPaid >= bookingAmount &&
             totalPaid > 0;
 
-       const requiredDownPayment = Math.max(
-                           0,
-                          totalAmount - toPaise(booking.financed)
-        );
+       const requiredDownPayment =
+    booking.payment_type === "finance"
+        ? requiredCustomerPayment
+        : 0;
 
        const isFinanceEligible =
     booking.payment_type === "finance" &&
@@ -2986,12 +3017,16 @@ router.patch("/:booking_id/allocate", async (req, res) => {
 
                 allocation_source: allocationSource,
 
-                total_paid: toAmount(totalPaid),
+                required_customer_payment:
+    toAmount(requiredCustomerPayment),
 
-                remaining_amount:
-                    toAmount(remainingAmount),
+total_paid:
+    toAmount(totalPaid),
 
-                payment_completed: isFullyPaid,
+remaining_amount:
+    toAmount(remainingAmount),
+
+payment_completed: isFullyPaid,
 
                 gate_pass_id: null
             }
@@ -4995,9 +5030,7 @@ router.get("/:booking_id/progress", async (req, res) => {
             booking.do_received_at
         );
 
-        const paymentCompleted = isFinance
-            ? fullPaymentCompleted && doReceived
-            : fullPaymentCompleted;
+        const paymentCompleted = fullPaymentCompleted;
 
         // 7. Fetch gate pass details
 
@@ -5111,17 +5144,15 @@ router.get("/:booking_id/progress", async (req, res) => {
             },
 
             {
-                key: isFinance
-                    ? "do_received"
-                    : "payment_completed",
+    key: "payment_completed",
 
-                label: isFinance
-                    ? "Down Payment and Finance DO"
-                    : "Full Cash Payment",
+    label: isFinance
+        ? "Finance Down Payment"
+        : "Full Cash Payment",
 
-                weight: 10,
-                completed: paymentCompleted
-            },
+    weight: 10,
+    completed: paymentCompleted
+},
 
             {
                 key: "allocation_approved",
@@ -5248,8 +5279,8 @@ router.get("/:booking_id/progress", async (req, res) => {
 
         } else if (isFinance && !paymentCompleted) {
 
-            nextAction =
-                "Complete finance down payment and DO confirmation";
+    nextAction =
+        "Complete finance down payment";
 
         } else if (!isAllocated) {
 
@@ -5405,8 +5436,7 @@ router.get("/:booking_id/progress", async (req, res) => {
                         do_received_by:
                             booking.do_received_by,
 
-                        finance_ready:
-                            paymentCompleted
+                        finance_ready: fullPaymentCompleted && doReceived
                     }
                     : null,
 
