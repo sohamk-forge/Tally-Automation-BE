@@ -460,11 +460,12 @@ router.get("/:customer_id", async (req, res) => {
                 b.rate,
                 b.stage,
                 b.finance_scheme_id,
-                fs.bank_name,
-                fs.scheme_name
                 b.do_number,
                 b.do_received_at,
-                b.do_received_by
+                b.do_received_by,
+                fs.bank_name,
+                fs.scheme_name
+               
 
             FROM ${DB_SCHEMA}.bookings b
 
@@ -506,14 +507,17 @@ router.get("/:customer_id", async (req, res) => {
             },
 
             finance: row.payment_type === "finance"
-                ? {
-                    finance_scheme_id: row.finance_scheme_id,
-                    bank_name: row.bank_name,
-                    scheme_name: row.scheme_name,
-                    tenure: row.tenure,
-                    rate: row.rate
-                }
-                : null,
+    ? {
+        finance_scheme_id: row.finance_scheme_id,
+        bank_name: row.bank_name,
+        scheme_name: row.scheme_name,
+        tenure: row.tenure,
+        rate: row.rate,
+        do_number: row.do_number,
+        do_received_at: row.do_received_at,
+        do_received_by: row.do_received_by
+    }
+    : null,
 
             price_snapshot: row.price_snapshot,
             accessories: row.accessories || []
