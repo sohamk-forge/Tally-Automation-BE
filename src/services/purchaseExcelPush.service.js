@@ -2,6 +2,7 @@ import pool from "../db/index.js";
 import { DB_SCHEMA } from "../config/db.js";
 import { safeEnqueuePurchase } from "../queues/purchase.queue.js";
 import { buildPurchaseExcelInvoice } from "./purchaseExcelBilling.js";
+import { godownForUser } from "./memberPages.service.js";
 
 /* =====================================================================
    SHARED: group every 'matched' purchase_po_lines row by invoice_no,
@@ -70,6 +71,10 @@ export async function pushMatchedLinesToInvoices(companyId) {
     // Review tab with its reason) but pushInvoice.worker.js holds it as
     // Needs Review instead of sending it to Tally.
     const invoiceData = buildPurchaseExcelInvoice(invoiceNo, lines, { purchaseLedger, vendorGstin });
+    // The uploader's branch godown; left blank, Tally books to Main Location.
+    const branchGodown = await godownForUser(companyId, userId);
+    if (branchGodown) invoiceData.line_items.forEach((item) => { item.godown_name = branchGodown; });
+
     if (invoiceData.review_reasons.length) {
       console.warn(`[BULK-PURCHASE] Invoice ${invoiceNo} will be held for review:`, invoiceData.review_reasons);
     }

@@ -1053,6 +1053,58 @@ async function fetchReceipts(req, res) {
     }
 }
 
+// ========================================
+// GET /api/receipts/accounts?company_id=
+// The Tally cash and UPI accounts for the caller's branches (set by the IT Team).
+// Receive payment uses these as the Account on each receipt.
+// ========================================
+
+router.get("/accounts", async (req, res) => {
+    try {
+        const companyId = Number(req.query.company_id);
+
+        if (!isValidId(companyId)) {
+            fail(400, "Valid company_id is required");
+        }
+
+        const userId = await resolveUserId(req);
+
+        if (!userId) {
+            fail(401, "Unauthenticated user");
+        }
+
+        if (!(await assertCompanyAccess(req, res, companyId))) {
+            return;
+        }
+
+        // The page check sets req.branchScope for people limited to some branches;
+        // company-wide people (and admins) get every active branch.
+        const scope = Array.isArray(req.branchScope) ? req.branchScope : null;
+
+        const { rows } = await pool.query(
+            `SELECT b.id AS branch_id, b.name AS branch_name,
+                    b.tally_cash_ledger AS cash_ledger,
+                    b.tally_bank_ledger AS bank_ledger
+               FROM ${DB_SCHEMA}.branches b
+              WHERE b.company_id = $1
+                AND b.is_active
+                AND ($2::int[] IS NULL OR b.id = ANY($2::int[]))
+              ORDER BY b.name`,
+            [companyId, scope]
+        );
+
+        return res.json({ success: true, branches: rows });
+
+    } catch (error) {
+        return res.status(error.status || 500).json({
+            success: false,
+            message: error.status
+                ? error.message
+                : "Failed to fetch receipt accounts"
+        });
+    }
+});
+
 router.get("/", fetchReceipts);
 
 router.get("/:receipt_id", fetchReceipts);

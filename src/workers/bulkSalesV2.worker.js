@@ -15,6 +15,7 @@ import {
 
 import { roundToNearestRupee } from "../services/purchaseExcelBilling.js";
 import { SAP_UPLOAD_SOURCE } from "../services/salesSapBilling.js";
+import { godownForUser } from "../services/memberPages.service.js";
 
 const connection = new IORedis({
   host: process.env.REDIS_HOST || "127.0.0.1",
@@ -635,6 +636,10 @@ const worker = new Worker(
 
     let successCount = 0;
     let failCount = 0;
+
+    // This format names no godown, so the uploader's branch godown replaces the default.
+    const branchGodown = await godownForUser(companyId, userId);
+    if (branchGodown) Object.values(invoices).forEach((inv) => { inv.godown_name = branchGodown; });
 
     for (const invoiceNo of Object.keys(invoices)) {
       try {

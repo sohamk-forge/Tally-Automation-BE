@@ -2,6 +2,8 @@ import express from "express";
 import pool from "../db/index.js";
 
 import { DB_SCHEMA } from "../config/db.js";
+import { resolveUserId } from "../utils/resolveUserId.js";
+import { godownForUser } from "../services/memberPages.service.js";
 const router = express.Router();
 
 /* =================================
@@ -24,9 +26,14 @@ router.get("/godowns", async (req, res) => {
       [company_id]
     );
 
+    // The caller's branch godown, preselected on sales, purchase and challan lines.
+    const userId = await resolveUserId(req);
+    const branchGodown = userId ? await godownForUser(company_id, userId) : "";
+
     return res.status(200).json({
       status     : "success",
       company_id,
+      branch_godown : branchGodown,
       total      : result.rows.length,
       godowns    : result.rows
     });

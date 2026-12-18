@@ -12,6 +12,7 @@ import {
 import {
   safeEnqueueSales
 } from "../queues/sales.queue.js";
+import { godownForUser } from "../services/memberPages.service.js";
 
 const connection = new IORedis({
   host: process.env.REDIS_HOST || "127.0.0.1",
@@ -133,6 +134,9 @@ const worker = new Worker(
 
     console.log(`[BULK-SALES] Processing job ${job.id} — reading Excel: ${filePath}`, { userId, companyId });
 
+    // Used when a row names no godown: the uploader's branch godown, else Tally's main one.
+    const fallbackGodown = (await godownForUser(companyId, userId)) || "Main Location";
+
     const workbook = XLSX.readFile(filePath);
     const sheetName = workbook.SheetNames[0];
     const sheet = workbook.Sheets[sheetName];
@@ -219,7 +223,7 @@ const worker = new Worker(
             ]);
             return godown && String(godown).trim()
               ? String(godown).trim()
-              : "Main Location";
+              : fallbackGodown;
           })(),
 
           taxable_amount: 0,

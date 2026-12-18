@@ -69,15 +69,22 @@ export async function up(knex) {
         });
 
 
-    // Preserve allocation status of existing bookings
-    await knex.raw(`
-        UPDATE ${DB_SCHEMA}.bookings
-        SET allocation_status = CASE
-            WHEN delivered_at IS NOT NULL THEN 'delivered'
-            WHEN allocated_at IS NOT NULL THEN 'allocated'
-            ELSE 'pending'
-        END
-    `);
+    // Preserve allocation status of existing bookings.
+    // allocated_at and delivered_at are created by the later 20261209140000, so on a
+    // database that runs in order there is nothing to carry over: every row is 'pending'.
+    const hasAllocatedAt = await knex.schema.withSchema(DB_SCHEMA).hasColumn("bookings", "allocated_at");
+    const hasDeliveredAt = await knex.schema.withSchema(DB_SCHEMA).hasColumn("bookings", "delivered_at");
+
+    if (hasAllocatedAt && hasDeliveredAt) {
+        await knex.raw(`
+            UPDATE ${DB_SCHEMA}.bookings
+            SET allocation_status = CASE
+                WHEN delivered_at IS NOT NULL THEN 'delivered'
+                WHEN allocated_at IS NOT NULL THEN 'allocated'
+                ELSE 'pending'
+            END
+        `);
+    }
 
 
     // Allowed allocation statuses

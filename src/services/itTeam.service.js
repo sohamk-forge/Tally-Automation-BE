@@ -1,5 +1,6 @@
 /**
- * IT Team: manages a company's users, branches and roles. It sees no business data.
+ * IT Team: manages a company's users, branches and roles. It sees no business data
+ * beyond the Tally group, ledger and godown names it assigns to branches.
  *
  * An invite sent from here carries a company_id and role 'member' (that is how it is told apart from the older
  * Team & Access invite). Accepting the link is enough: there is no separate approval step.
@@ -440,20 +441,64 @@ export const getMemberPages = async (userId, companyId) => {
 
 const duplicate = (err, message) => (err.code === "23505" ? new ItError(409, message) : err);
 
+// The names Tally posts with. Each is optional; an empty string means "not set".
+const TALLY_FIELDS = ["tally_customer_group", "tally_cash_ledger", "tally_bank_ledger", "tally_godown"];
+
+const tallyNames = (tally) => {
+  const out = {};
+  for (const key of TALLY_FIELDS) {
+    const text = typeof tally?.[key] === "string" ? tally[key].trim() : "";
+    out[key] = text || null;
+  }
+  return out;
+};
+
 export const listBranches = async (companyId) => {
   const { rows } = await pool.query(
-    `SELECT id, code, name, is_active FROM ${S}.branches WHERE company_id = $1 ORDER BY name`,
+    `SELECT id, code, name, is_active, ${TALLY_FIELDS.join(", ")}
+       FROM ${S}.branches WHERE company_id = $1 ORDER BY name`,
     [companyId]
   );
   return rows;
 };
 
-export const createBranch = async ({ companyId, code, name, createdBy }) => {
+// What the branch dialog picks from: names only, as synced from Tally. No balances or vouchers.
+export const getTallyOptions = async (companyId) => {
+  const names = async (sql) => (await pool.query(sql, [companyId])).rows.map((r) => r.name);
+  const [customer_groups, cash_ledgers, bank_ledgers, godowns] = await Promise.all([
+    names(`SELECT DISTINCT group_name AS name FROM ${S}.parent_groups
+            WHERE company_id = $1 AND TRIM(group_name) <> '' ORDER BY 1`),
+    names(`SELECT DISTINCT ledger_name AS name FROM ${S}.all_ledger_details
+            WHERE company_id = $1 AND deleted_at IS NULL AND parent_group ILIKE '%cash%' ORDER BY 1`),
+    names(`SELECT DISTINCT ledger_name AS name FROM ${S}.all_ledger_details
+            WHERE company_id = $1 AND deleted_at IS NULL
+              AND (LOWER(TRIM(parent_group)) IN ('bank accounts', 'bank od a/c', 'bank occ a/c')
+                OR LOWER(TRIM(primary_group)) IN ('bank accounts', 'bank od a/c', 'bank occ a/c'))
+            ORDER BY 1`),
+    names(`SELECT DISTINCT godown_name AS name FROM ${S}.godown_details
+            WHERE company_id = $1 AND TRIM(godown_name) <> '' ORDER BY 1`),
+  ]);
+  return { customer_groups, cash_ledgers, bank_ledgers, godowns };
+};
+
+export const createBranch = async ({ companyId, code, name, tally, createdBy }) => {
+  const t = tallyNames(tally);
   try {
     const { rows } = await pool.query(
-      `INSERT INTO ${S}.branches (company_id, code, name, created_by) VALUES ($1, $2, $3, $4)
-       RETURNING id, code, name, is_active`,
-      [companyId, required(code, "Branch code").toUpperCase(), required(name, "Branch name"), createdBy]
+      `INSERT INTO ${S}.branches
+         (company_id, code, name, created_by, tally_customer_group, tally_cash_ledger, tally_bank_ledger, tally_godown)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING id, code, name, is_active, ${TALLY_FIELDS.join(", ")}`,
+      [
+        companyId,
+        required(code, "Branch code").toUpperCase(),
+        required(name, "Branch name"),
+        createdBy,
+        t.tally_customer_group,
+        t.tally_cash_ledger,
+        t.tally_bank_ledger,
+        t.tally_godown,
+      ]
     );
     return rows[0];
   } catch (err) {
@@ -462,17 +507,32 @@ export const createBranch = async ({ companyId, code, name, createdBy }) => {
 };
 
 // The code stays as created: numbers already issued carry it.
-export const updateBranch = async ({ companyId, branchId, name, isActive }) => {
+// `tally` is applied only when sent; a missing key leaves the stored names alone.
+export const updateBranch = async ({ companyId, branchId, name, isActive, tally }) => {
+  const hasTally = tally !== undefined;
+  const t = tallyNames(tally);
   try {
     const { rows } = await pool.query(
-      `UPDATE ${S}.branches SET name = COALESCE($3, name), is_active = COALESCE($4, is_active), updated_at = now()
+      `UPDATE ${S}.branches SET
+         name = COALESCE($3, name),
+         is_active = COALESCE($4, is_active),
+         tally_customer_group = CASE WHEN $5 THEN $6 ELSE tally_customer_group END,
+         tally_cash_ledger    = CASE WHEN $5 THEN $7 ELSE tally_cash_ledger END,
+         tally_bank_ledger    = CASE WHEN $5 THEN $8 ELSE tally_bank_ledger END,
+         tally_godown         = CASE WHEN $5 THEN $9 ELSE tally_godown END,
+         updated_at = now()
        WHERE id = $1 AND company_id = $2
-       RETURNING id, code, name, is_active`,
+       RETURNING id, code, name, is_active, ${TALLY_FIELDS.join(", ")}`,
       [
         positiveId(branchId, "branch"),
         companyId,
         name === undefined ? null : required(name, "Branch name"),
         typeof isActive === "boolean" ? isActive : null,
+        hasTally,
+        t.tally_customer_group,
+        t.tally_cash_ledger,
+        t.tally_bank_ledger,
+        t.tally_godown,
       ]
     );
     if (!rows.length) throw new ItError(404, "Branch not found");

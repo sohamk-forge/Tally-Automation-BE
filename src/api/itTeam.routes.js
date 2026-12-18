@@ -88,10 +88,13 @@ export const createItTeamRouter = ({ auth = verifySession(), sendLink = sendLogi
   company.delete("/people/:userId", handle((req) =>
     it.removePerson({ companyId: req.it.companyId, userId: req.params.userId })));
 
+  company.get("/tally-options", handle((req) => it.getTallyOptions(req.it.companyId)));
+
   company.post("/branches", handle((req) => it.createBranch({
     companyId: req.it.companyId,
     code: req.body?.code,
     name: req.body?.name,
+    tally: req.body?.tally,
     createdBy: req.it.userId,
   })));
   company.patch("/branches/:branchId", handle((req) => it.updateBranch({
@@ -99,6 +102,7 @@ export const createItTeamRouter = ({ auth = verifySession(), sendLink = sendLogi
     branchId: req.params.branchId,
     name: req.body?.name,
     isActive: req.body?.is_active,
+    tally: req.body?.tally,
   })));
 
   const role = (req, roleId) => it.saveRole({

@@ -1,6 +1,7 @@
 import express from "express";
 import pool from "../db/index.js";
 import { resolveUserId } from "../utils/resolveUserId.js";
+import { queueCustomerLedger } from "../services/customerLedger.service.js";
 import {
   assertCompanyAccess
 } from "../middleware/companyAccess.middleware.js";
@@ -240,11 +241,33 @@ if (
 
     await client.query("COMMIT");
 
-    // 13. Return success response
+    // 13. Create the customer's ledger in Tally under the branch's customer group.
+    // Best effort: the customer is already saved, so a failure here does not undo it.
+    let ledger = { status: "skipped", reason: "Branch has no customer group in Tally" };
+    try {
+      const { rows: [branchRow] } = await pool.query(
+        `SELECT tally_customer_group FROM ${DB_SCHEMA}.branches WHERE id = $1 AND company_id = $2`,
+        [branch_id, company_id]
+      );
+      if (branchRow?.tally_customer_group) {
+        ledger = await queueCustomerLedger({
+          companyId: company_id,
+          userId,
+          parentGroup: branchRow.tally_customer_group,
+          customer: { name, mobile, address },
+        });
+      }
+    } catch (ledgerErr) {
+      console.error("[CUSTOMER ONBOARDING] Ledger queue failed:", ledgerErr.message);
+      ledger = { status: "failed", reason: "Customer saved, but the Tally ledger could not be queued" };
+    }
+
+    // 14. Return success response
     return res.status(201).json({
       success: true,
       message: "Customer onboarded successfully",
-      data: result.rows[0]
+      data: result.rows[0],
+      ledger
     });
 
   } catch (error) {

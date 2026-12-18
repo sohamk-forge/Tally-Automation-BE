@@ -139,7 +139,7 @@ export const ruleFor = (path) => {
 export const BRANCH_TAGGED = ["/api/bookings", "/api/receipts", "/api/customers", "/api/exchange-bikes", "/api/vehicle-gate-passes"];
 
 // Exact list paths whose handler reads req.branchScope and filters by it.
-export const BRANCH_FILTERED_LISTS = ["/api/bookings", "/api/receipts", "/api/customers/onboarding"];
+export const BRANCH_FILTERED_LISTS = ["/api/bookings", "/api/receipts", "/api/receipts/accounts", "/api/customers/onboarding"];
 
 // Single records: the table and the id in the path. The record's branch is checked against the grant.
 // Order matters: the first match wins.

@@ -41,16 +41,39 @@ export const isMemberOnly = async (userId) => {
   return rows[0]?.only_member === true;
 };
 
-// The branch (of those given) whose Tally cash ledger is this ledger name, or null.
+// The branch (of those given) whose Tally cash or UPI bank ledger is this ledger name, or null.
 export const branchForCashLedger = async (companyId, ledgerName, branchIds) => {
   if (!ledgerName || !branchIds.length) return null;
   const { rows } = await pool.query(
     `SELECT id FROM ${S}.branches
-     WHERE company_id = $1 AND id = ANY($2::int[]) AND tally_cash_ledger = $3
+     WHERE company_id = $1 AND id = ANY($2::int[]) AND $3 IN (tally_cash_ledger, tally_bank_ledger)
      LIMIT 1`,
     [companyId, branchIds, ledgerName]
   );
   return rows.length ? Number(rows[0].id) : null;
+};
+
+// The godown of this person's branch (all active branches if their role names none).
+// Returns '' unless those branches agree on one godown, so stock never moves on a guess.
+// A failed lookup also returns '': the godown is only a default, so it must not stop an upload.
+export const godownForUser = async (companyId, userId) => {
+  try {
+    const { rows } = await pool.query(
+      `WITH mine AS (
+         SELECT DISTINCT branch_id FROM ${S}.member_roles
+          WHERE company_id = $1 AND user_id = $2 AND revoked_at IS NULL AND branch_id IS NOT NULL
+       )
+       SELECT DISTINCT COALESCE(TRIM(b.tally_godown), '') AS name
+         FROM ${S}.branches b
+        WHERE b.company_id = $1 AND b.is_active
+          AND (NOT EXISTS (SELECT 1 FROM mine) OR b.id IN (SELECT branch_id FROM mine))`,
+      [companyId, userId]
+    );
+    return rows.length === 1 ? rows[0].name : "";
+  } catch (err) {
+    console.log("BRANCH GODOWN ERROR:", err.message);
+    return "";
+  }
 };
 
 // The branch of one record in a branch-tagged table.
