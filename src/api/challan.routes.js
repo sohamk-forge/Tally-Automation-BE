@@ -55,7 +55,12 @@ import {
   getChallanById,
   updateChallanStatus,
   peekNextChallanNumber,
+  deleteChallan
 } from "../services/challan.service.js";
+
+import {
+    assertCompanyAccess
+} from "../middleware/companyAccess.middleware.js";
 
 const router = express.Router();
 
@@ -508,6 +513,74 @@ router.get("/:id", async (req, res) => {
     console.error("[Challan] GET by id:", err.message);
     return errRes(res, 500, err.message);
   }
+});
+
+// DELETE /api/v1/challan/:id?company_id=4
+
+router.delete("/:id", async (req, res) => {
+    try {
+
+        const challanId = Number(req.params.id);
+        const companyId = Number(req.query.company_id);
+
+        // 1. Validate required IDs
+        if (
+            !Number.isSafeInteger(challanId) ||
+            challanId <= 0 ||
+            challanId > 2147483647 ||
+            !Number.isSafeInteger(companyId) ||
+            companyId <= 0 ||
+            companyId > 2147483647
+        ) {
+            return errRes(
+                res,
+                400,
+                "Valid challan_id and company_id are required"
+            );
+        }
+
+        // 2. Verify company access
+        if (!(await assertCompanyAccess(
+            req, res, companyId
+        ))) {
+            return;
+        }
+
+        // 3. Delete challan
+        const deleted = await deleteChallan(
+            challanId,
+            companyId
+        );
+
+        // 4. Return success response
+        return ok(res, 200, {
+            message: "Challan deleted successfully",
+            data: deleted
+        });
+
+    } catch (error) {
+
+        console.error(
+            "[Challan] Delete error:",
+            error.message
+        );
+
+        if (error.code === "23503") {
+            return errRes(
+                res,
+                409,
+                "Challan is linked to another record"
+            );
+        }
+
+        return errRes(
+            res,
+            error.status || 500,
+            error.status
+                ? error.message
+                : "Failed to delete challan"
+        );
+    }
 });
 
 export default router;

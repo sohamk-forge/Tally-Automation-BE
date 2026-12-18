@@ -206,26 +206,8 @@ async function getOrInitSettings(client, companyId) {
   );
 
   if (settingsRes.rows.length) {
-    const challanCount = await client.query(
-      `SELECT COUNT(*) FROM ${DB_SCHEMA}.challans WHERE company_id = $1`,
-      [companyId]
-    );
-
-    const count = parseInt(challanCount.rows[0].count, 10);
-
-    if (count === 0 && Number(settingsRes.rows[0].last_number) > 0) {
-      const resetRes = await client.query(
-        `UPDATE ${DB_SCHEMA}.challan_settings
-         SET last_number = 0, updated_at = NOW()
-         WHERE company_id = $1
-         RETURNING *`,
-        [companyId]
-      );
-      return resetRes.rows[0];
-    }
-
     return settingsRes.rows[0];
-  }
+}
 
   // Unreachable in practice (the row was just ensured above); kept as a clear
   // failure rather than returning undefined to the caller.
@@ -277,9 +259,12 @@ export async function peekNextChallanNumber(companyId) {
     [companyId]
   );
 
-  if (!result.rows.length || parseInt(result.rows[0].challan_count, 10) === 0) {
-    return { next_challan_number: formatChallanNo(1), current_seq: 0 };
-  }
+ if (!result.rows.length) {
+    return {
+        next_challan_number: formatChallanNo(1),
+        current_seq: 0
+    };
+}
 
   const nextSeq = Number(result.rows[0].last_number) + 1;
   return {
@@ -842,4 +827,110 @@ export async function markChallansInvoiced(companyId, challanNumbers, customerNa
   );
 
   return result.rowCount;
+}
+
+export async function deleteChallan(challanId, companyId) {
+    const client = await pool.connect();
+
+    const fail = (status, message) => {
+        const error = new Error(message);
+        error.status = status;
+        throw error;
+    };
+
+    try {
+        await client.query("BEGIN");
+
+        // 1. Fetch and lock challan
+        const result = await client.query(`
+            SELECT
+                id,
+                company_id,
+                challan_number,
+                status
+            FROM ${DB_SCHEMA}.challans
+            WHERE id = $1
+            AND company_id = $2
+            FOR UPDATE
+        `, [challanId, companyId]);
+
+        if (!result.rowCount) {
+            fail(404, "Challan not found");
+        }
+
+        const challan = result.rows[0];
+
+        // 2. Only draft challans can be deleted
+        if (challan.status !== "DRAFT") {
+            fail(409, "Only draft challans can be deleted");
+        }
+
+        // 3. Check exchange-bike resale dependency
+        const resaleResult = await client.query(`
+            SELECT id
+            FROM ${DB_SCHEMA}.exchange_bike_resales
+            WHERE challan_id = $1
+            LIMIT 1
+        `, [challanId]);
+
+        if (resaleResult.rowCount > 0) {
+            fail(409, "Challan is linked to an exchange-bike resale");
+        }
+
+        // 4. Check sales invoice dependency
+        const invoiceResult = await client.query(`
+            SELECT s.id
+            FROM ${DB_SCHEMA}.sales_invoice_extractions s
+
+            CROSS JOIN LATERAL jsonb_array_elements(
+                CASE
+                    WHEN jsonb_typeof(
+                        s.raw_json->'delivery_challans'
+                    ) = 'array'
+                    THEN s.raw_json->'delivery_challans'
+                    ELSE '[]'::jsonb
+                END
+            ) AS dc
+
+            WHERE s.company_id = $1
+            AND TRIM(dc->>'number') = $2
+            AND COALESCE(dc->>'source', 'challan')
+                <> 'quotation'
+
+            LIMIT 1
+        `, [
+            companyId,
+            challan.challan_number
+        ]);
+
+        if (invoiceResult.rowCount > 0) {
+            fail(409, "Challan is linked to a sales invoice");
+        }
+
+        // 5. Delete challan
+        const deleted = await client.query(`
+            DELETE FROM ${DB_SCHEMA}.challans
+            WHERE id = $1
+            AND company_id = $2
+            RETURNING
+                id,
+                company_id,
+                challan_number,
+                status
+        `, [challanId, companyId]);
+
+        await client.query("COMMIT");
+
+        return deleted.rows[0];
+
+    } catch (error) {
+
+        await client.query("ROLLBACK")
+            .catch(console.error);
+
+        throw error;
+
+    } finally {
+        client.release();
+    }
 }
