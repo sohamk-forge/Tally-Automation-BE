@@ -2,7 +2,6 @@ import crypto from "crypto";
 import pool from "../db/index.js";
 import { DB_SCHEMA } from "../config/db.js";
 import { checkSeatAvailable } from "../utils/companyMembers.js";
-import { acceptItInvite } from "./itTeam.service.js";
 
 /**
  * Company access is gated by connector_pairing_tokens (user_id + company_id +
@@ -83,9 +82,6 @@ export const createInvite = async (invitedByUserId, email, role = "staff") => {
  * inviter explicitly approves it.
  */
 export const markInviteAccepted = async (supertokensUserId, email) => {
-  // IT Team invites need no approval: accepting the link gives the access.
-  await acceptItInvite(supertokensUserId, email);
-
   // Looked up by email, not supertokens_user_id: an invitee who already had
   // an account under a different SuperTokens recipe (e.g. EmailPassword)
   // keeps their original local profile row, which won't carry this new

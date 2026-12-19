@@ -11,6 +11,9 @@ services:
       # Units differ: access token is SECONDS, refresh token is MINUTES.
       ACCESS_TOKEN_VALIDITY: "900"
       REFRESH_TOKEN_VALIDITY: "720"
+      # How long an emailed invite / set-password link works, in milliseconds (24 hours).
+      # Keep LINK_VALIDITY in src/services/mailer.service.js in step.
+      PASSWORDLESS_CODE_LIFETIME: "86400000"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:

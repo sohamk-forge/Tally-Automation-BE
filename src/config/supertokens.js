@@ -8,6 +8,9 @@ import Dashboard from "supertokens-node/recipe/dashboard/index.js";
 import { ensureLocalUserProfile } from "../services/userProfile.service.js";
 import { markInviteAccepted } from "../services/invite.service.js";
 import { sendSignupOtp } from "../services/otp.service.js";
+import { sendRawMail } from "../services/mailer.service.js";
+import { sendSetPasswordLink } from "../services/loginLink.service.js";
+import { needsSetPasswordLink, onLinkUsed } from "../services/accountSetup.service.js";
 import {
   getPlaceholderConnectionURI,
   networkInterceptor,
@@ -63,15 +66,10 @@ export const initSupertokens = () => {
                 email: process.env.SMTP_USER,
               },
             },
+            // SuperTokens' own sender does not force IPv4, which this host needs (see mailer.service.js).
             override: (originalImplementation) => ({
               ...originalImplementation,
-              sendRawEmail: async (input) => {
-                if (!process.env.SMTP_USER || !process.env.SMTP_PASSWORD) {
-                  console.log(`SMTP not configured — password reset email for ${input.toEmail} not sent (subject: ${input.subject})`);
-                  return;
-                }
-                await originalImplementation.sendRawEmail(input);
-              },
+              sendRawEmail: (input) => sendRawMail(input),
             }),
           }),
         },
@@ -93,6 +91,20 @@ export const initSupertokens = () => {
         override: {
           apis: (originalImplementation) => ({
             ...originalImplementation,
+            // Someone who never finished an invite has no password to reset, so SuperTokens would send
+            // nothing. Send them a set-password link instead. The reply is the same either way.
+            generatePasswordResetTokenPOST: async (input) => {
+              const email = input.formFields.find((f) => f.id === "email")?.value;
+              if (await needsSetPasswordLink(email)) {
+                try {
+                  await sendSetPasswordLink(email, input.options.req.getHeaderValue("origin"));
+                } catch (err) {
+                  console.log("SET PASSWORD LINK ERROR:", err.message);
+                }
+                return { status: "OK" };
+              }
+              return originalImplementation.generatePasswordResetTokenPOST(input);
+            },
             signUpPOST: async (input) => {
               const response = await originalImplementation.signUpPOST(input);
               if (response.status === "OK") {
@@ -136,6 +148,8 @@ export const initSupertokens = () => {
                 // ever having gone through the invite-send step.
                 await ensureLocalUserProfile(response.user.id, email, "user", {}, false);
                 await markInviteAccepted(response.user.id, email);
+                const { existingAccount } = await onLinkUsed(response, email);
+                if (existingAccount) return { ...response, existingAccount };
               }
               return response;
             },

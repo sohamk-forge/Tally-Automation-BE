@@ -75,6 +75,46 @@ export const sendOtpEmail = async (toEmail, otp) => {
   });
 };
 
+// Must match PASSWORDLESS_CODE_LIFETIME in docker-compose.yml (and on the server).
+export const LINK_VALIDITY = "24 hours";
+
+// Sends a ready-made message (SuperTokens' password reset) through our own transport.
+export const sendRawMail = async ({ toEmail, subject, body, isHtml }) => {
+  if (!process.env.SMTP_USER || !process.env.SMTP_PASSWORD) {
+    console.log(`SMTP not configured — password reset email for ${toEmail} not sent (subject: ${subject})`);
+    return;
+  }
+
+  await sendWithRetry({
+    from: `"${process.env.SMTP_FROM_NAME || "Tally Automation"}" <${process.env.SMTP_USER}>`,
+    to: toEmail,
+    subject,
+    [isHtml ? "html" : "text"]: body,
+  });
+};
+
+// For "Forgot password" from someone who has not set a first password yet.
+export const sendSetPasswordEmail = async (toEmail, link) => {
+  if (!process.env.SMTP_USER || !process.env.SMTP_PASSWORD) {
+    console.log(`SMTP not configured — set-password link for ${toEmail}: ${link}`);
+    return;
+  }
+
+  await sendWithRetry({
+    from: `"${process.env.SMTP_FROM_NAME || "Tally Automation"}" <${process.env.SMTP_USER}>`,
+    to: toEmail,
+    subject: "Set your password — Tally Automation",
+    html: `
+      <p>You asked to reset your password on Tally Automation.</p>
+      <p><a href="${link}">Click here to set your password</a></p>
+      <p>This link is valid for ${LINK_VALIDITY} and works once.</p>
+      <p>If the link doesn't work, copy and paste this URL into your browser:</p>
+      <p>${link}</p>
+      <p>If you didn't ask for this, you can ignore this email.</p>
+    `,
+  });
+};
+
 export const sendInviteEmail = async (toEmail, inviteLink) => {
   if (!process.env.SMTP_USER || !process.env.SMTP_PASSWORD) {
     console.log(`SMTP not configured — invite link for ${toEmail}: ${inviteLink}`);
@@ -88,6 +128,7 @@ export const sendInviteEmail = async (toEmail, inviteLink) => {
     html: `
       <p>You've been invited to join the team on Tally Automation.</p>
       <p><a href="${inviteLink}">Click here to accept the invite</a></p>
+      <p>This link is valid for ${LINK_VALIDITY} and works once.</p>
       <p>If the link doesn't work, copy and paste this URL into your browser:</p>
       <p>${inviteLink}</p>
     `,

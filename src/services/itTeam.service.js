@@ -3,7 +3,8 @@
  * beyond the Tally group, ledger and godown names it assigns to branches.
  *
  * An invite sent from here carries a company_id and role 'member' (that is how it is told apart from the older
- * Team & Access invite). Accepting the link is enough: there is no separate approval step.
+ * Team & Access invite). There is no separate approval step: the invite is accepted once the person has set a
+ * password through the emailed link (see accountSetup.service.js).
  *
  * IT never gets a connector_pairing_tokens row, because that row is what opens a company's business data.
  */
@@ -257,7 +258,8 @@ export const createItInvite = ({ companyId, email, isItTeam = false, assignments
   });
 
 /**
- * Called when someone signs in through an emailed link: turns their pending IT Team invite into access.
+ * Turns a person's pending IT Team invite into access. Call only after they have shown they own the inbox
+ * (an emailed link) and have a password.
  */
 export const acceptItInvite = (supertokensUserId, email) =>
   inTransaction(async (db) => {

@@ -1,5 +1,6 @@
 import supertokens from "supertokens-node";
 import EmailPassword from "supertokens-node/recipe/emailpassword/index.js";
+import Session from "supertokens-node/recipe/session/index.js";
 import pool from "../db/index.js";
 import { DB_SCHEMA } from "../config/db.js";
 
@@ -58,6 +59,8 @@ export const setPasswordForUser = async (localUserId, email, password) => {
       return { error: result.status };
     }
     emailPasswordRecipeUserId = emailPasswordUser.id;
+    // The password just changed: sign out anyone still using the old one.
+    await Session.revokeAllSessionsForUser(emailPasswordUser.id);
   } else {
     const result = await EmailPassword.signUp("public", email, password);
     if (result.status !== "OK") {
@@ -75,5 +78,5 @@ export const setPasswordForUser = async (localUserId, email, password) => {
     [emailPasswordRecipeUserId, localUserId]
   );
 
-  return { ok: true };
+  return { ok: true, supertokensUserId: emailPasswordRecipeUserId };
 };

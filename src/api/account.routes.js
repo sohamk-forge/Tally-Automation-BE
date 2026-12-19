@@ -4,6 +4,7 @@ import { deleteUser } from "supertokens-node";
 import { verifySession } from "supertokens-node/recipe/session/framework/express/index.js";
 import { getLocalUserId } from "../utils/getLocalUserId.js";
 import { changePasswordForUser, getHasPassword, setPasswordForUser } from "../services/account.service.js";
+import { acceptItInvite } from "../services/itTeam.service.js";
 import pool from "../db/index.js";
 import { DB_SCHEMA } from "../config/db.js";
 
@@ -60,12 +61,18 @@ router.post("/set-password", verifySession(), async (req, res) => {
       return res.status(400).json({ status: "error", message: result.error });
     }
 
+    // Signed in through an emailed link (so the inbox is theirs) and now has a password:
+    // this is the moment an IT Team invite is accepted.
+    const isPasswordlessOnly = supertokensUser.loginMethods.every((lm) => lm.recipeId === "passwordless");
+    if (isPasswordlessOnly) {
+      await acceptItInvite(result.supertokensUserId, email);
+    }
+
     await req.session.revokeSession();
 
     // The old passwordless-only identity is no longer needed once the user
     // has a real EmailPassword login — clean it up rather than leaving a
     // duplicate, unusable login method behind.
-    const isPasswordlessOnly = supertokensUser.loginMethods.every((lm) => lm.recipeId === "passwordless");
     if (isPasswordlessOnly) {
       await deleteUser(supertokensUserId);
     }
