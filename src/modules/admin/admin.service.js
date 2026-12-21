@@ -14,6 +14,7 @@ import { computeClientHealth } from "./admin.health.js";
 import { getClientPagePermissions } from "./admin.permissions.js";
 import { getClientAddons } from "./admin.addons.js";
 import { getClientAudit } from "./admin.audit.js";
+import { getClientSettings } from "./admin.settings.js";
 
 // API 1 - List clients
 export async function listClients(query) {
@@ -30,7 +31,8 @@ export async function listClients(query) {
             hasOldPendingJobs: client.hasOldPendingJobs
         }),
 
-        plan: null,
+        plan: client.plan,
+        clientStatus: client.clientStatus,
         connector: client.connector,
         tally: client.tally,
         lastSyncAt: client.lastSyncAt,
@@ -52,10 +54,11 @@ export async function getClient(companyId, auditCursor = null) {
         return null;
     }
 
-    const [pages, addons, audit] = await Promise.all([
+    const [pages, addons, audit, settings] = await Promise.all([
         getClientPagePermissions(companyId),
         getClientAddons(companyId),
-        getClientAudit(companyId, auditCursor)
+        getClientAudit(companyId, auditCursor),
+        getClientSettings(companyId)
     ]);
 
     return {
@@ -63,11 +66,8 @@ export async function getClient(companyId, auditCursor = null) {
         pages,
         addons,
         audit,
-        plan: null,
-        switches: null,
-        limits: null,
-        alerts: null,
-        licence: null
+        ...settings,
+        licence: header.licence
     };
 }
 export async function getClientSyncHealth(companyId, limit = 10) {

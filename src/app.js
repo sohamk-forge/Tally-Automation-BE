@@ -135,6 +135,7 @@ from "./api/pushOdBank.routes.js";
 
 import invoiceRoutes
 from "./api/invoices.routes.js";
+import { createOcrRouter } from "./api/ocrProxy.routes.js";
 
 import salesInvoiceRoutes
 from "./api/salesInvoices.routes.js";
@@ -490,6 +491,8 @@ app.use(
 ================================= */
 // Platform Admin APIs
 app.use("/api/admin", adminRoutes);
+// The OCR service, behind the same company check as the rest of the app.
+app.use("/api/ocr", ...requireSessionAndCompany(), createOcrRouter());
 app.use(
   "/api",
   ...requireSessionAndCompany(),

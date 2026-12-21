@@ -42,7 +42,7 @@ import { isTransientDbError, sleepMs, withDbRetry } from "../utils/transientDbEr
     } from "../utils/createAuditLog.js";
   import { syncProfitLossSummary } from "../services/profitLossSummarySync.service.js";
     import { safeEnqueueSync } from "../queues/sync.queue.js";
-    import { SYNC_STEP_COUNT, SYNC_STEP_LABELS } from "../config/syncSteps.js";
+    import { SYNC_COOLDOWN_SECONDS, SYNC_STEP_COUNT, SYNC_STEP_LABELS } from "../config/syncSteps.js";
 
 
 
@@ -208,7 +208,6 @@ async function userOwnsCompany(userId, companyId, client = null) {
   sendSignupOtp) for consistency, rather than inventing a new response
   shape for the same kind of cooldown.
 =================================================== */
-const SYNC_COOLDOWN_SECONDS = 5 * 60;
 
 async function checkSyncCooldown(companyId) {
   const recent = await pool.query(
@@ -2621,11 +2620,11 @@ router.post("/manual", async (req, res) => {
 
     const result = await pool.query(
       `
-      INSERT INTO app_test.job_logs (job_type, status, payload, user_id)
-      VALUES ($1, $2, $3, $4)
+      INSERT INTO app_test.job_logs (job_type, status, payload, user_id, company_id)
+      VALUES ($1, $2, $3, $4, $5)
       RETURNING id
       `,
-      ["manual_sync", "pending", payload, userId]
+      ["manual_sync", "pending", payload, userId, companyId]
     );
 
     const jobLogId = result.rows[0].id;
@@ -2771,16 +2770,17 @@ router.post("/manual-auto", async (req, res) => {
     const result = await pool.query(
       `
       INSERT INTO app_test.job_logs
-        (job_type, status, payload, user_id)
+        (job_type, status, payload, user_id, company_id)
       VALUES
-        ($1, $2, $3, $4)
+        ($1, $2, $3, $4, $5)
       RETURNING id
       `,
       [
         "manual_sync",
         "pending",
         payload,
-        userId
+        userId,
+        syncCompanyId
       ]
     );
 

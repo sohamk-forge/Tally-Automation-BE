@@ -3,10 +3,27 @@ import { DB_SCHEMA } from "../../config/db.js";
 import { getConnectorStatus } from "./admin.connector.js";
 import { computeClientHealth } from "./admin.health.js";
 
+// A sync whose steps failed is still stored as 'completed', with the reason in error_message.
+const isFailedSync = (sync) =>
+    Boolean(sync) && (sync.status === "failed" || Boolean(sync.error_message));
+
+// Fallback for companies whose sync has no job_logs row.
+async function getLastSyncedAt(companyIds) {
+    const { rows } = await pool.query(`
+        SELECT company_id, MAX(last_synced_at) AS last_synced_at
+        FROM ${DB_SCHEMA}.sync_state
+        WHERE company_id = ANY($1::int[])
+        GROUP BY company_id
+    `, [companyIds]);
+
+    return new Map(rows.map(row => [row.company_id, row.last_synced_at]));
+}
+
 export async function getClients({
     q,
     status = "active",
     issues = false,
+    plan_status: planStatus,
     page = 1,
     limit = 50
 }) {
@@ -14,7 +31,9 @@ export async function getClients({
 
     const baseQuery = `
         FROM ${DB_SCHEMA}.companies c
+        LEFT JOIN ${DB_SCHEMA}.company_plans p ON p.company_id = c.id
         WHERE c.merged_into_company_id IS NULL
+        AND ($3::text IS NULL OR p.client_status = $3)
         AND (
             $1::text = 'all'
             OR ($1 = 'active' AND c.archived_at IS NULL)
@@ -26,16 +45,17 @@ export async function getClients({
         )
     `;
 
-    const params = [status, q || null];
+    const params = [status, q || null, planStatus || null];
+    const columns = "c.id, c.name, p.plan, p.client_status";
 
     const companyQuery = issues
-        ? `SELECT c.id, c.name
+        ? `SELECT ${columns}
            ${baseQuery}
            ORDER BY c.name, c.id`
-        : `SELECT c.id, c.name
+        : `SELECT ${columns}
            ${baseQuery}
            ORDER BY c.name, c.id
-           LIMIT $3 OFFSET $4`;
+           LIMIT $4 OFFSET $5`;
 
     const [companyResult, countResult] = await Promise.all([
         pool.query(
@@ -62,7 +82,7 @@ export async function getClients({
 
     const companyIds = companies.map(c => c.id);
 
-    const [connectorStatuses, syncResult, pendingResult] =
+    const [connectorStatuses, syncResult, pendingResult, lastSynced] =
         await Promise.all([
             getConnectorStatus(companyIds),
 
@@ -72,9 +92,11 @@ export async function getClients({
                 )
                     (payload->>'companyId')::int AS company_id,
                     status,
-                    completed_at
+                    completed_at,
+                    error_message
                 FROM ${DB_SCHEMA}.job_logs
                 WHERE job_type = 'manual_sync'
+                AND status IN ('completed', 'failed')
                 AND (payload->>'companyId')::int = ANY($1::int[])
                 ORDER BY
                     (payload->>'companyId')::int,
@@ -93,7 +115,9 @@ export async function getClients({
                 WHERE company_id = ANY($1::int[])
                 AND status = 'pending'
                 GROUP BY company_id
-            `, [companyIds])
+            `, [companyIds]),
+
+            getLastSyncedAt(companyIds)
         ]);
 
     const syncMap = new Map(
@@ -112,10 +136,12 @@ export async function getClients({
         return {
             id: company.id,
             name: company.name,
+            plan: company.plan ?? null,
+            clientStatus: company.client_status ?? null,
             connector: connector?.connector ?? "offline",
             tally: connector?.tally ?? "unknown",
-            lastSyncAt: sync?.completed_at ?? null,
-            lastSyncFailed: sync?.status === "failed",
+            lastSyncAt: sync?.completed_at ?? lastSynced.get(company.id) ?? null,
+            lastSyncFailed: isFailedSync(sync),
             pendingJobs: pending?.pending_jobs ?? 0,
             hasOldPendingJobs:
                 pending?.has_old_pending_jobs ?? false
@@ -178,7 +204,8 @@ export async function getClientDetails(companyId) {
         connectorStatuses,
         syncResult,
         pendingResult,
-        memberResult
+        memberResult,
+        lastSynced
     ] = await Promise.all([
         getConnectorStatus([companyId]),
 
@@ -186,6 +213,7 @@ export async function getClientDetails(companyId) {
             SELECT status, completed_at
             FROM ${DB_SCHEMA}.job_logs
             WHERE job_type = 'manual_sync'
+            AND status IN ('completed', 'failed')
             AND (payload->>'companyId')::int = $1
             ORDER BY created_at DESC, id DESC
             LIMIT 1
@@ -202,7 +230,9 @@ export async function getClientDetails(companyId) {
             SELECT COUNT(*)::int AS seats_used
             FROM ${DB_SCHEMA}.company_members
             WHERE company_id = $1
-        `, [companyId])
+        `, [companyId]),
+
+        getLastSyncedAt([companyId])
     ]);
 
     const connector = connectorStatuses[companyId];
@@ -214,7 +244,8 @@ export async function getClientDetails(companyId) {
         created_at: company.created_at,
         connector: connector?.connector ?? "offline",
         tally: connector?.tally ?? "unknown",
-        lastSyncAt: sync?.completed_at ?? null,
+        licence: connector?.licence ?? "unknown",
+        lastSyncAt: sync?.completed_at ?? lastSynced.get(companyId) ?? null,
         openJobs: pendingResult.rows[0].pending_jobs,
         seatsUsed: memberResult.rows[0].seats_used
     };

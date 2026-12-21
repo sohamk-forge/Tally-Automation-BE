@@ -6,6 +6,7 @@ import {
     getClientSyncHealthController,
     getOverallSyncHealthController
 } from "./admin.controller.js";
+import { saveClientConfigController, resolveSyncFailureController } from "./admin.write.controller.js";
 
 export function createAdminRouter(requireAdmin) {
     if (typeof requireAdmin !== "function") {
@@ -13,6 +14,14 @@ export function createAdminRouter(requireAdmin) {
     }
 
     const router = express.Router();
+
+    router.get("/me", requireAdmin, (req, res) =>
+        res.json({ status: "success", data: { role: req.platformAdmin?.role ?? null } })
+    );
+
+    // Writes: Editors only (requirePlatformAdmin refuses support_viewer on anything but GET).
+    router.put("/clients/:companyId/config", requireAdmin, saveClientConfigController);
+    router.post("/clients/:companyId/sync-failures/resolve", requireAdmin, resolveSyncFailureController);
 
     // API 1 — Client list
     router.get(

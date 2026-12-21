@@ -4,6 +4,8 @@ import {
     classifyCause,
     parseSteps
 } from "./admin.sync.helpers.js";
+import { SYNC_COOLDOWN_SECONDS } from "../../config/syncSteps.js";
+import { LICENCE_INACTIVE_MESSAGE } from "../../services/tallyLicence.service.js";
 
 export function formatRecentSync(job) {
     const steps = parseSteps(job.raw_response);
@@ -101,6 +103,14 @@ export async function getOpenFailure(companyId) {
                       FROM last_good
                   )
               )
+              AND created_at > COALESCE(
+                  (
+                      SELECT MAX(resolved_at)
+                      FROM ${DB_SCHEMA}.sync_failure_resolutions
+                      WHERE company_id = $1
+                  ),
+                  '-infinity'
+              )
         )
         SELECT
             COUNT(*)::int AS failure_count,
@@ -177,8 +187,6 @@ export async function getStuckJobs(companyId) {
     };
 }
 
-const SYNC_COOLDOWN_SECONDS = 300;
-
 export async function getCooldownEndsAt(companyId) {
     const result = await pool.query(`
         SELECT
@@ -187,9 +195,11 @@ export async function getCooldownEndsAt(companyId) {
         FROM ${DB_SCHEMA}.job_logs
         WHERE job_type = 'manual_sync'
           AND (payload->>'companyId')::int = $1
+          -- Same rule as the sync route: a sync refused for the licence starts no cooldown.
+          AND COALESCE(error_message, '') <> $3
         ORDER BY created_at DESC, id DESC
         LIMIT 1
-    `, [companyId, SYNC_COOLDOWN_SECONDS]);
+    `, [companyId, SYNC_COOLDOWN_SECONDS, LICENCE_INACTIVE_MESSAGE]);
 
     return result.rows[0]?.cooldown_ends_at ?? null;
 }

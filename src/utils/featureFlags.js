@@ -9,7 +9,7 @@ import { DB_SCHEMA } from "../config/db.js";
 
 // Add-ons that have graduated from per-company opt-in to available for every
 // company. Remove a key here to go back to company_feature_flags gating.
-const GLOBALLY_ENABLED_FEATURES = ["bulk_purchase_reconciliation"];
+export const GLOBALLY_ENABLED_FEATURES = ["bulk_purchase_reconciliation"];
 
 export async function isFeatureEnabled(companyId, featureKey) {
   if (!companyId || !featureKey) return false;

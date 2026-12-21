@@ -90,6 +90,7 @@ export const PAGE_RULES = [
   ["/api/invoice", ["invoices", "po", "sales_invoices"], ["invoices", "po", "sales_invoices"]],
   ["/api/gst/auth/credentials", ["gst_recon", "invoices", "sales_invoices"], ["gst_recon"]], // GSTIN on invoice headers
   ["/api/invoices", ["invoices", "po", "sales_invoices"], ["invoices", "po", "sales_invoices"]],
+  ["/api/ocr", ["invoices"], ["invoices"]], // uploaded purchase bills
   ["/api/bulk-purchase-upload", ["invoices", "po"], ["invoices", "po"]],
   ["/api/purchase-validation", ["po"], ["po"]],
   ["/api/vendor-gstin-mapping", ["invoices", "po"], ["invoices"]],

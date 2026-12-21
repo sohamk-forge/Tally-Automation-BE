@@ -22,4 +22,7 @@ export const SYNC_STEP_LABELS = [
   "SALES INVOICE DELIVERY DETAILS"
 ];
 
+// A company cannot be synced again until this many seconds have passed.
+export const SYNC_COOLDOWN_SECONDS = 5 * 60;
+
 export const SYNC_STEP_COUNT = SYNC_STEP_LABELS.length;

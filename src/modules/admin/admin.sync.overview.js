@@ -64,6 +64,12 @@ export async function getSyncOverviewRows(range = "24h") {
                   OR (j.created_at, j.id) >
                      (g.created_at, g.sync_id)
               )
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM ${DB_SCHEMA}.sync_failure_resolutions r
+                  WHERE r.company_id = c.id
+                    AND r.resolved_at >= j.created_at
+              )
         ),
 
         failure_summary AS (
@@ -147,8 +153,9 @@ export function buildSyncOverview(
 
     for (const client of allClients) {
         if (client.cause) {
+            // Weighted by failed syncs, not by clients.
             causeCounts[client.cause] =
-                (causeCounts[client.cause] || 0) + 1;
+                (causeCounts[client.cause] || 0) + client.failures;
         }
     }
 

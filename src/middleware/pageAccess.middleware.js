@@ -140,6 +140,8 @@ export const requirePageAccess = async (req, res, next) => {
     if (!req.session) return next();
 
     const path = req.originalUrl.split("?")[0];
+    // Our internal admin API: guarded by requirePlatformAdmin, not by a company's page rules.
+    if (path.startsWith("/api/admin/")) return next();
     const rule = ruleFor(path);
     const level = READ.has(req.method) ? "view" : "edit";
     const need = rule ? (level === "view" ? rule[0] : rule[1]) : null;

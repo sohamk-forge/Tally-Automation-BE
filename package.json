@@ -16,7 +16,9 @@
     "seed:run": "knex seed:run",
     "db:reset": "npm run migrate:rollback && npm run migrate:latest",
     "migrate:users-to-supertokens": "node scripts/migrate-users-to-supertokens.js",
-    "deploy": "git pull && npm install && npm run migrate:latest && (pm2 reload tally-backend --update-env || pm2 start src/server.js --name tally-backend)"
+    "deploy": "git pull && npm install && npm run migrate:latest && (pm2 reload tally-backend --update-env || pm2 start src/server.js --name tally-backend)",
+    "test:ocr": "node --test --test-force-exit test/ocr/*.test.mjs",
+    "test:admin": "node --test --test-force-exit --test-concurrency=1 test/admin/*.test.mjs"
   },
   "dependencies": {
     "@bull-board/api": "^7.1.5",

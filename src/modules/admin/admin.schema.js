@@ -11,6 +11,8 @@ export const clientListQuerySchema = z.object({
         .default("false")
         .transform(value => value === "true"),
 
+    plan_status: z.enum(["Active", "Trial", "Suspended"]).optional(),
+
     page: z.coerce.number()
         .int()
         .min(1)
