@@ -1,3 +1,4 @@
+import adminRoutes from "./api/admin.routes.js";
 import express from "express";
 import cors from "cors";
 import supertokens from "supertokens-node";
@@ -487,7 +488,8 @@ app.use(
 /* =================================
    LEDGER VOUCHER APIs
 ================================= */
-
+// Platform Admin APIs
+app.use("/api/admin", adminRoutes);
 app.use(
   "/api",
   ...requireSessionAndCompany(),
