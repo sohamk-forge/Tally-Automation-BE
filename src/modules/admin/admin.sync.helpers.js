@@ -1,25 +1,8 @@
-import { SYNC_STEP_COUNT } from "../../config/syncSteps.js";
+import { SYNC_STEP_LABELS } from "../../config/syncSteps.js";
 
-export const SYNC_STEPS = Object.freeze([
-    "COMPANY DETAILS",
-    "ALL LEDGERS",
-    "BANK ACCOUNTS",
-    "STOCK GROUP GST DETAILS",
-    "STOCK GROUP SUMMARY",
-    "UNITS",
-    "GODOWNS",
-    "PURCHASE/SALES LEDGERS",
-    "PAYABLE/DEBTORS",
-    "PARENT GROUPS",
-    "PROFIT & LOSS",
-    "PROFIT & LOSS SUMMARY",
-    "VOUCHERS",
-    "SALES INVOICE DELIVERY DETAILS"
-]);
-
-if (SYNC_STEPS.length !== SYNC_STEP_COUNT) {
-    throw new Error("Admin sync step count mismatch");
-}
+export const SYNC_STEPS = Object.freeze(
+    SYNC_STEP_LABELS.map(step => step.trim().toUpperCase())
+);
 
 export function classifyCause(errorMessage) {
     if (!errorMessage) return null;
