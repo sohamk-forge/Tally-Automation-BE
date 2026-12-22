@@ -79,6 +79,7 @@ export const PAGE_RULES = [
   ["/api/group-summary-bank", ["banking", "ledgers"], ["banking"]],
   ["/api/push-bank", ["banking"], ["banking"]],
   ["/api/push-od-bank", ["banking"], ["banking"]],
+  ["/api/banking-settings", ["banking"], ["banking"]],
   ["/api/pdf-service", ["banking", "invoices"], ["banking", "invoices"]], // bank statement uploads
 
   // Inventory and purchase

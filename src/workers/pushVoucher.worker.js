@@ -18,6 +18,8 @@ import { resolveTallyOwner } from "../services/connectorOwner.service.js";
 import { guardVoucherXml, formatGuardMessage } from "../services/voucherMastersGuard.js";
 import { ensureVoucherNumber } from "../services/voucherNumbering.service.js";
 import { checkCompanyReady } from "../services/companyProfile.service.js";
+import { getNarrationSettings } from "../services/bankNarration.service.js";
+import { placeNarration } from "../services/bankNarrationRules.js";
 
 const connection = new IORedis({
   host: process.env.REDIS_HOST || "127.0.0.1",
@@ -424,6 +426,12 @@ const worker = new Worker(
       // themselves on import — without a number the voucher lands in Import
       // Exceptions. Assigned once and saved, so a retry reuses it.
       const voucherNumber = await ensureVoucherNumber(voucher);
+      // Bank statement rows put the narration where the Banking page settings say.
+      const placed = placeNarration({
+        settings: await getNarrationSettings(voucher.company_id),
+        group,
+        ledgers
+      });
       const payload = {
         company: voucher.company_name,
         voucher_type: voucher.voucher_type,
@@ -432,10 +440,8 @@ const worker = new Worker(
         voucher_number: voucherNumber || "",
         date: formattedDate,
         party_ledger: voucher.party_ledger,
-        narration: isClub
-          ? group.map(v => v.narration).filter(Boolean).join(" | ")
-          : (voucher.narration || ""),
-        ledgers
+        narration: placed.narration,
+        ledgers: placed.ledgers
       };
 
       console.log("📤 Generating XML for payload:", JSON.stringify(payload, null, 2));

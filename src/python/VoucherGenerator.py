@@ -251,6 +251,12 @@ class VoucherGenerator:
                 "ledger_name"
             ]
 
+            if ledger.get("narration"):
+                ET.SubElement(
+                    entry,
+                    "NARRATION"
+                ).text = ledger["narration"]
+
             ET.SubElement(
                 entry,
                 "ISDEEMEDPOSITIVE"
