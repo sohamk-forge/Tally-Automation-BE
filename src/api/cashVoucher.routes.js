@@ -3,7 +3,6 @@ import db from "../db/index.js";
 import { resolveUserId } from "../utils/resolveUserId.js";
 import { safeEnqueueVoucher } from "../queues/voucher.queue.js";
 import { createCashVoucherService } from "../services/cashVoucher.service.js";
-import { CASH_LEDGER } from "../services/cashVoucherRules.js";
 
 const router = express.Router();
 const service = createCashVoucherService({ db, enqueue: safeEnqueueVoucher });
@@ -42,13 +41,13 @@ router.get("/", handle((req, { companyId }) => service.list({ companyId, date: d
 router.get("/:id", handle((req, key) => service.get(key)));
 
 router.post("/", handle(async (req, { companyId }) => {
-  const { date, type, lines, narration } = req.body || {};
-  return service.create({ companyId, date: day(date), type, lines, narration, userId: await resolveUserId(req) });
+  const { date, type, account, lines, narration } = req.body || {};
+  return service.create({ companyId, date: day(date), type, account, lines, narration, userId: await resolveUserId(req) });
 }));
 
 router.put("/:id", handle(async (req, key) => {
-  const { type, lines, narration, version } = req.body || {};
-  return service.save({ ...key, type, lines, narration, version, userId: await resolveUserId(req) });
+  const { type, account, lines, narration, version } = req.body || {};
+  return service.save({ ...key, type, account, lines, narration, version, userId: await resolveUserId(req) });
 }));
 
 router.delete("/:id", handle(async (req, key) => {
@@ -62,9 +61,9 @@ router.post("/:id/push", handle(async (req, key) => {
   const refuse = (status, message) => { throw Object.assign(new Error(message), { status }); };
   if (!userId) refuse(404, "No profile found for this account");
   if (!String(companyName || "").trim()) refuse(400, "company_name is required");
-  // The page rules check branch-limited people against this value, so it must be the one used.
-  if (bankLedger !== CASH_LEDGER) refuse(400, `This voucher is always on the ${CASH_LEDGER} ledger`);
-  return service.push({ ...key, version, userId, companyName: String(companyName).trim() });
+  // The page rules check branch-limited people against this value; the service requires it to match.
+  if (!bankLedger) refuse(400, "bank_ledger is required");
+  return service.push({ ...key, version, userId, bankLedger, companyName: String(companyName).trim() });
 }));
 
 export default router;

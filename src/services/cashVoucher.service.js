@@ -12,7 +12,7 @@ import { CASH_LEDGER, validateDraft, voucherState } from "./cashVoucherRules.js"
 
 const DRAFTS = `${DB_SCHEMA}.cash_payment_vouchers`;
 const ROWS = `${DB_SCHEMA}.contra_vouchers`;
-const COLUMNS = `id, voucher_type, to_char(voucher_date, 'YYYY-MM-DD') AS date, lines, narration, version, updated_at`;
+const COLUMNS = `id, voucher_type, account, to_char(voucher_date, 'YYYY-MM-DD') AS date, lines, narration, version, updated_at`;
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const CHANGED = "This voucher was changed somewhere else. Reload it before saving.";
@@ -36,6 +36,7 @@ export function createCashVoucherService({ db, enqueue }) {
     id: draft.id,
     date: draft.date,
     type: draft.voucher_type,
+    account: draft.account,
     number,
     lines: draft.lines,
     narration: draft.narration,
@@ -92,22 +93,36 @@ export function createCashVoucherService({ db, enqueue }) {
     return rows;
   }
 
-  async function create({ companyId, date, type, lines, narration, userId }) {
+  // "Cash" or the Tally cash ledger of one of the company's branches.
+  async function checkedAccount(companyId, account) {
+    const name = String(account || "").trim() || CASH_LEDGER;
+    if (name === CASH_LEDGER) return name;
+    const known = await db.query(
+      `SELECT 1 FROM ${DB_SCHEMA}.branches WHERE company_id = $1 AND tally_cash_ledger = $2 AND is_active`,
+      [companyId, name]
+    );
+    if (!known.rowCount) throw fail(400, "Choose a cash ledger set for one of your branches.");
+    return name;
+  }
+
+  async function create({ companyId, date, type, account, lines, narration, userId }) {
     const draft = validateDraft({ type, lines, narration });
     if (!draft.ok) throw fail(400, draft.message);
+    const ledger = await checkedAccount(companyId, account);
     const inserted = await db.query(
-      `INSERT INTO ${DRAFTS} (company_id, voucher_date, voucher_type, lines, narration, updated_by)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO ${DRAFTS} (company_id, voucher_date, voucher_type, lines, narration, updated_by, account)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        RETURNING id`,
-      [companyId, date, draft.type, JSON.stringify(draft.lines), draft.narration, userId]
+      [companyId, date, draft.type, JSON.stringify(draft.lines), draft.narration, userId, ledger]
     );
     return get({ companyId, id: inserted.rows[0].id });
   }
 
   // version: the one the caller loaded.
-  async function save({ companyId, id, type, lines, narration, version, userId }) {
+  async function save({ companyId, id, type, account, lines, narration, version, userId }) {
     const draft = validateDraft({ type, lines, narration });
     if (!draft.ok) throw fail(400, draft.message);
+    const ledger = account === undefined ? null : await checkedAccount(companyId, account);
 
     await transaction(async (client) => {
       const current = await findDraft(client, companyId, id, true);
@@ -116,9 +131,9 @@ export function createCashVoucherService({ db, enqueue }) {
       await editableRows(client, current);
       await client.query(
         `UPDATE ${DRAFTS}
-            SET voucher_type = $3, lines = $4, narration = $5, updated_by = $6, version = version + 1, updated_at = NOW()
+            SET voucher_type = $3, lines = $4, narration = $5, updated_by = $6, account = $7, version = version + 1, updated_at = NOW()
           WHERE company_id = $1 AND id = $2`,
-        [companyId, current.id, draft.type, JSON.stringify(draft.lines), draft.narration, userId]
+        [companyId, current.id, draft.type, JSON.stringify(draft.lines), draft.narration, userId, ledger || current.account]
       );
     });
     return get({ companyId, id });
@@ -139,11 +154,13 @@ export function createCashVoucherService({ db, enqueue }) {
     });
   }
 
-  async function push({ companyId, id, version, userId, companyName }) {
+  async function push({ companyId, id, version, userId, companyName, bankLedger }) {
     const ids = await transaction(async (client) => {
       const current = await findDraft(client, companyId, id, true);
       if (!current) throw fail(404, "Save the draft before pushing it.");
       if (current.version !== Number(version)) throw fail(409, CHANGED);
+      // The page rules checked bankLedger against the person's branches, so it must be the one used.
+      if (bankLedger !== undefined && bankLedger !== current.account) throw fail(409, CHANGED);
       const old = await editableRows(client, current);
       if (!current.lines.length) throw fail(400, "Add at least one entry before pushing.");
       await cancelRows(client, old);
@@ -157,7 +174,7 @@ export function createCashVoucherService({ db, enqueue }) {
               amount, narration, status, force_push, user_id, club_group_id, cash_voucher_id)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',TRUE,$9,$10,$11)
            RETURNING id`,
-          [companyId, companyName, current.voucher_type, current.date, line.ledger, CASH_LEDGER, line.amount,
+          [companyId, companyName, current.voucher_type, current.date, line.ledger, current.account || CASH_LEDGER, line.amount,
             line.details || null, userId, group, current.id]
         );
         made.push(res.rows[0].id);
