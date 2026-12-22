@@ -5,6 +5,8 @@ import {
     assertCompanyAccess
 } from "../middleware/companyAccess.middleware.js";
 
+import { withDeliveryRequiredDisplay, renderIssuedGatePass } from "../services/deliveryRequired.service.js";
+
 const router = express.Router();
 const DB_SCHEMA = "app_test";
 
@@ -138,6 +140,7 @@ const PASS_SELECT = `
         b.owner_request_status,
         b.owner_remarks,
         b.stage AS booking_stage,
+        b.delivery_required_at,
         b.delivered_at
 
     FROM ${DB_SCHEMA}.vehicle_gate_passes gp
@@ -207,7 +210,7 @@ router.get("/", async (req, res) => {
             success: true,
             message: "Gate passes fetched successfully",
             total: result.rowCount,
-            data: result.rows
+            data: result.rows.map(withDeliveryRequiredDisplay)
         });
 
     } catch (error) {
@@ -263,7 +266,7 @@ router.get("/by-booking/:booking_id", async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Gate pass fetched successfully",
-            data: pass
+            data: withDeliveryRequiredDisplay(pass)
         });
 
     } catch (error) {
@@ -315,10 +318,21 @@ router.get("/:id", async (req, res) => {
             });
         }
 
+        // Print the same issued pass; no new voucher or gate-pass number is created.
+        if (req.query.format === "html") {
+            if (pass.status !== "issued") {
+                fail(409, "Issue the gate pass before printing");
+            }
+            return res.status(200)
+                .set("Cache-Control", "no-store")
+                .type("html")
+                .send(renderIssuedGatePass(pass));
+        }
+
         return res.status(200).json({
             success: true,
             message: "Gate pass fetched successfully",
-            data: pass
+            data: withDeliveryRequiredDisplay(pass)
         });
 
     } catch (error) {
@@ -396,6 +410,7 @@ router.patch("/:id/issue", async (req, res) => {
                 b.stage,
                 b.allocation_status,
                 b.allocation_approved_at,
+                b.delivery_required_at,
                 b.chassis_no,
                 b.colour,
                 c.name AS customer_name,
@@ -543,7 +558,10 @@ if (
         return res.status(200).json({
             success: true,
             message: "Gate pass issued successfully",
-            data: updated.rows[0]
+            data: withDeliveryRequiredDisplay({
+                ...updated.rows[0],
+                delivery_required_at: booking.delivery_required_at
+            })
         });
 
     } catch (error) {

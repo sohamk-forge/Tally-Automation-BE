@@ -5,6 +5,11 @@ import {
     assertCompanyAccess
 } from "../middleware/companyAccess.middleware.js";
 
+import {
+    parseDeliveryRequiredAt,
+    assertDeliveryRequiredEditable
+} from "../services/deliveryRequired.service.js";
+
 const router = express.Router();
 const DB_SCHEMA = "app_test";
 
@@ -3095,6 +3100,7 @@ router.patch("/:booking_id/schedule-handover", async (req, res) => {
         const {
             company_id,
             handover_scheduled_at,
+            delivery_required_at,
             handover_remarks
         } = req.body || {};
 
@@ -3149,6 +3155,11 @@ router.patch("/:booking_id/schedule-handover", async (req, res) => {
                 message: "Handover remarks must be a string"
             });
         }
+
+        // Omitted means retain the customer's existing requested delivery time.
+        const requiredAt = delivery_required_at === undefined
+            ? undefined
+            : parseDeliveryRequiredAt(delivery_required_at);
 
         // Common error helper
 
@@ -3279,6 +3290,7 @@ router.patch("/:booking_id/schedule-handover", async (req, res) => {
             SET handover_scheduled_at = $1,
                 handover_scheduled_by = $2,
                 handover_remarks = $3,
+                delivery_required_at = COALESCE($6::timestamptz, delivery_required_at),
                 stage = 'handover_scheduled',
                 updated_at = NOW()
 
@@ -3296,6 +3308,7 @@ router.patch("/:booking_id/schedule-handover", async (req, res) => {
                 allocation_status,
                 stage,
                 handover_scheduled_at,
+                delivery_required_at,
                 handover_scheduled_by,
                 handover_remarks,
                 updated_at
@@ -3304,7 +3317,8 @@ router.patch("/:booking_id/schedule-handover", async (req, res) => {
             userId,
             cleanText(handover_remarks) || null,
             bookingId,
-            companyId
+            companyId,
+            requiredAt ?? null
         ]);
 
         // 14. Record booking event
@@ -3335,6 +3349,10 @@ router.patch("/:booking_id/schedule-handover", async (req, res) => {
                     booking.handover_scheduled_at,
                 handover_scheduled_at:
                     scheduledDate.toISOString(),
+                previous_delivery_required_at:
+                    booking.delivery_required_at ?? null,
+                delivery_required_at:
+                    updated.rows[0].delivery_required_at,
                 handover_remarks:
                     cleanText(handover_remarks) || null
             })
@@ -3377,6 +3395,81 @@ router.patch("/:booking_id/schedule-handover", async (req, res) => {
 });
 
 
+
+// ========================================
+// PATCH /api/bookings/:booking_id/delivery-required
+// Reschedule only the customer's requested date, even after gate pass issue.
+// ========================================
+router.patch("/:booking_id/delivery-required", async (req, res) => {
+    let client;
+    try {
+        const bookingId = Number(req.params.booking_id);
+        const companyId = Number(req.body?.company_id);
+        if (!isValidId(bookingId) || !isValidId(companyId)) {
+            badRequest("Valid booking_id and company_id are required");
+        }
+        const requiredAt = parseDeliveryRequiredAt(req.body?.delivery_required_at);
+        const auth = await authForCompany(req, res, companyId);
+        if (!auth) return;
+
+        client = await pool.connect();
+        await client.query("BEGIN");
+        const found = await client.query(`
+            SELECT *
+            FROM ${DB_SCHEMA}.bookings
+            WHERE id = $1 AND company_id = $2
+            FOR UPDATE
+        `, [bookingId, companyId]);
+        if (!found.rowCount) {
+            throw Object.assign(new Error("Booking not found"), { status: 404 });
+        }
+        const booking = found.rows[0];
+        if (!(await hasExchangeRole(
+            client, auth.userId, companyId, booking.branch_id, ALLOCATE_ROLES
+        ))) {
+            throw Object.assign(new Error("Manager or admin access required"), { status: 403 });
+        }
+
+        assertDeliveryRequiredEditable(booking);
+
+        const updated = await client.query(`
+            UPDATE ${DB_SCHEMA}.bookings
+            SET delivery_required_at = $1, updated_at = NOW()
+            WHERE id = $2 AND company_id = $3
+            RETURNING id, company_id, branch_id, stage, allocation_status,
+                handover_scheduled_at, delivery_required_at, updated_at
+        `, [requiredAt, bookingId, companyId]);
+
+        await client.query(`
+            INSERT INTO ${DB_SCHEMA}.booking_events (
+                company_id, booking_id, from_stage, to_stage, by_user, note
+            )
+            VALUES ($1, $2, $3, $3, $4, $5)
+        `, [companyId, bookingId, booking.stage, auth.userId, JSON.stringify({
+            action: booking.delivery_required_at
+                ? "delivery_required_rescheduled"
+                : "delivery_required_set",
+            previous_delivery_required_at: booking.delivery_required_at ?? null,
+            delivery_required_at: requiredAt
+        })]);
+
+        await client.query("COMMIT");
+        return res.status(200).json({
+            success: true,
+            message: "Customer-required delivery date updated successfully",
+            data: updated.rows[0]
+        });
+    } catch (error) {
+        if (client) await client.query("ROLLBACK").catch(console.error);
+        if (!error.status) console.error("Delivery requirement update error:", error);
+        return res.status(error.status || 500).json({
+            success: false,
+            message: error.status ? error.message : "Failed to update customer-required delivery date"
+        });
+    } finally {
+        if (client) client.release();
+    }
+});
 
 // ========================================
 // PATCH /api/bookings/:booking_id/approve-allocation
@@ -3585,6 +3678,7 @@ else {
                 allocation_approved_at,
                 allocation_approved_by,
                 handover_scheduled_at,
+                delivery_required_at,
                 payment_due_at,
                 updated_at
         `, [
@@ -4413,6 +4507,7 @@ router.get("/monthly-delivery-tracker", async (req, res) => {
                     b.created_at,
                     b.allocated_at,
                     b.handover_scheduled_at,
+                    b.delivery_required_at,
                     b.allocation_approved_at,
                     b.delivered_at,
                     b.delivered_by,
@@ -4673,6 +4768,7 @@ router.get("/monthly-delivery-tracker", async (req, res) => {
                             chassis_no,
                             batch_no,
                             stage,
+                            delivery_required_at,
                             delivered_at,
                             delivered_by
 
@@ -4708,7 +4804,8 @@ router.get("/monthly-delivery-tracker", async (req, res) => {
                             chassis_no,
                             stage,
                             allocation_status,
-                            handover_scheduled_at
+                            handover_scheduled_at,
+                            delivery_required_at
 
                         FROM monthly
 
@@ -5475,6 +5572,9 @@ router.get("/:booking_id/progress", async (req, res) => {
 
                     scheduled_at:
                         booking.handover_scheduled_at,
+
+                    delivery_required_at:
+                        booking.delivery_required_at,
 
                     scheduled_by:
                         booking.handover_scheduled_by,
