@@ -21,6 +21,7 @@ import { resolveStateName, normalizeStateName } from "../utils/gstState.js";
 import { pushedLedgerStillInTally, pushedStockItemStillInTally } from "../utils/masterSoftDelete.js";
 import { SAP_UPLOAD_SOURCE, checkSapSalesInvoice } from "../services/salesSapBilling.js";
 import { guardVoucherXml, buildInvoiceFailure } from "../services/voucherMastersGuard.js";
+import { normalizeStockName, prepareSalesBatchLines } from "../services/salesBatches.js";
 
 const connection = new IORedis({
   host: process.env.REDIS_HOST || "127.0.0.1",
@@ -740,6 +741,36 @@ const worker = new Worker(
         };
       }
 
+      // Select Sales batch XML from the verified stock master (same flag
+      // introduced for Purchase batch XML). Never trust a caller-supplied flag.
+      const sourceLines = invoice.line_items || [];
+      const stockNames = [...new Set(sourceLines.map(item =>
+        normalizeStockName(item.item_name || item.stock_name || item.name)))];
+      const stockRows = await pool.query(
+        `SELECT DISTINCT ON (regexp_replace(LOWER(TRIM(item_name)), '\\s+', ' ', 'g'))
+            regexp_replace(LOWER(TRIM(item_name)), '\\s+', ' ', 'g') AS stock_key,
+            batchwise_enabled, unit
+         FROM ${DB_SCHEMA}.stock_group_summary
+         WHERE company_id = $1 AND deleted_at IS NULL
+           AND regexp_replace(LOWER(TRIM(item_name)), '\\s+', ' ', 'g') = ANY($2::text[])
+         ORDER BY regexp_replace(LOWER(TRIM(item_name)), '\\s+', ' ', 'g'), id DESC`,
+        [row.company_id, stockNames]
+      );
+      const masterSettings = new Map(stockRows.rows.map(stock => [stock.stock_key, stock]));
+      const salesLines = prepareSalesBatchLines(sourceLines, masterSettings, invoice.godown_name);
+      // Only the batch envelope needs these extra company fields.
+      let batchCompanyDetails = {};
+      if (salesLines.some(item => item.batchwise_enabled === true)) {
+        const { rows } = await pool.query(
+          `SELECT gstin, state FROM ${DB_SCHEMA}.company_details WHERE company_id = $1 LIMIT 1`,
+          [row.company_id]
+        );
+        batchCompanyDetails = {
+          company_gstin: rows[0]?.gstin || "",
+          company_state: rows[0]?.state || ""
+        };
+      }
+
       // A Manual / "Automatic (Manual Override)" Sales type needs a voucher number. The invoice number
       // from the upload already goes out as the voucher number (sales_generator.py); only an invoice
       // with none, that is not an edit of an existing voucher, gets one from the app.
@@ -750,6 +781,8 @@ const worker = new Worker(
 
       let xml = await generateXmlViaQueue("sales", {
         ...invoice,
+        ...batchCompanyDetails,
+        line_items: salesLines,
 
         voucher_number: assignedVoucherNumber || undefined,
 

@@ -238,24 +238,35 @@ def sub(parent, tag, text=""):
 
 envelope = Element("ENVELOPE")
 
+has_batch_items = any(item.get("batchwise_enabled") is True for item in line_items)
 header = sub(envelope, "HEADER")
-sub(header, "VERSION",      "1")
-sub(header, "TALLYREQUEST", "Import")
-sub(header, "TYPE",         "Data")
-sub(header, "ID",           "Vouchers")
-
-body = sub(envelope, "BODY")
-desc = sub(body, "DESC")
-
-sv = sub(desc, "STATICVARIABLES")
-sub(sv, "SVVCHIMPORTFORMAT", "XML")
-sub(sv, "SVCURRENTCOMPANY",  COMPANY_NAME)
-
-tm = sub(desc, "TALLYMESSAGE")
+if has_batch_items:
+    sub(header, "TALLYREQUEST", "Import Data")
+    body = sub(envelope, "BODY")
+    imp = sub(body, "IMPORTDATA")
+    request_desc = sub(imp, "REQUESTDESC")
+    sub(request_desc, "REPORTNAME", "Vouchers")
+    sv = sub(request_desc, "STATICVARIABLES")
+    sub(sv, "SVCURRENTCOMPANY", COMPANY_NAME)
+    tm = sub(sub(imp, "REQUESTDATA"), "TALLYMESSAGE")
+else:
+    # Preserve existing non-batch Sales XML exactly.
+    sub(header, "VERSION",      "1")
+    sub(header, "TALLYREQUEST", "Import")
+    sub(header, "TYPE",         "Data")
+    sub(header, "ID",           "Vouchers")
+    body = sub(envelope, "BODY")
+    desc = sub(body, "DESC")
+    sv = sub(desc, "STATICVARIABLES")
+    sub(sv, "SVVCHIMPORTFORMAT", "XML")
+    sub(sv, "SVCURRENTCOMPANY",  COMPANY_NAME)
+    tm = sub(desc, "TALLYMESSAGE")
 tm.set("xmlns:UDF", "TallyUDF")
 
 vch = sub(tm, "VOUCHER")
 vch.set("VCHTYPE", "Sales")
+if has_batch_items:
+    vch.set("OBJVIEW", "Invoice Voucher View")
 alter_voucher_number = str(invoice.get("alter_voucher_number") or "").strip()
 alter_voucher_date   = str(invoice.get("alter_voucher_date") or "").strip()
 if alter_voucher_number and alter_voucher_date:
@@ -306,6 +317,17 @@ if party_country:
 if place_of_supply:
     sub(vch, "PLACEOFSUPPLY", place_of_supply)
 
+if has_batch_items:
+    sub(vch, "PARTYMAILINGNAME", party_name)
+    sub(vch, "BASICBUYERNAME", party_name)
+    if invoice.get("company_gstin"):
+        sub(vch, "CMPGSTIN", invoice["company_gstin"])
+    if invoice.get("company_state"):
+        sub(vch, "CMPGSTSTATE", invoice["company_state"])
+    sub(vch, "PERSISTEDVIEW", "Invoice Voucher View")
+    sub(vch, "VCHENTRYMODE", "Item Invoice")
+    # Keep the company's existing automatic/manual numbering; do not force
+    # the template's Auto Retain option or change existing Alter matching.
 sub(vch, "ISINVOICE", "Yes")
 
 narration = invoice.get("narration", "")
@@ -317,7 +339,7 @@ for item in line_items:
     qty    = float(item.get("quantity") or item.get("qty") or 1)
     rate   = float(item.get("rate", 0))
     # ✅ abs() — works whether frontend sends +100 or -100
-    amount = abs(float(item.get("amount") or (qty * rate)))
+    amount = abs(float(item["amount"])) if item.get("batchwise_enabled") is True else abs(float(item.get("amount") or (qty * rate)))
     ledger = item.get("ledger") or sales_ledger
     godown = item.get("godown_name") or invoice.get("godown_name")
     description = (item.get("description") or item.get("narration") or "").strip()
@@ -332,13 +354,32 @@ for item in line_items:
         sub(desc_list, "BASICUSERDESCRIPTION", description)
 
     sub(ail, "STOCKITEMNAME",    name)
+    is_batch = item.get("batchwise_enabled") is True
+    unit = str(item.get("unit") or "").strip()
+    if is_batch:
+        sub(ail, "GSTRATEINFERAPPLICABILITY", "As per Masters/Company")
+        sub(ail, "GSTHSNINFERAPPLICABILITY", "As per Masters/Company")
     sub(ail, "ISDEEMEDPOSITIVE", "No")
-    sub(ail, "RATE",             f"{rate:.2f}")
-    sub(ail, "AMOUNT",           f"{amount:.2f}")   # ✅ always +100.00
-    sub(ail, "ACTUALQTY",        f"{qty:.2f}")
-    sub(ail, "BILLEDQTY",        f"{qty:.2f}")
+    sub(ail, "RATE", f"{rate:.2f}/{unit}" if is_batch else f"{rate:.2f}")
+    sub(ail, "AMOUNT", f"{amount:.2f}")  # Positive sales stock outwards
+    quantity_text = f"{qty} {unit}".strip() if is_batch else f"{qty:.2f}"
+    sub(ail, "ACTUALQTY", quantity_text)
+    sub(ail, "BILLEDQTY", quantity_text)
 
-    if godown:
+    if is_batch:
+        batches = item.get("batch_allocations") or []
+        if not batches or not unit:
+            raise ValueError(f"Batch allocations and unit required for {name}")
+        for batch in batches:
+            allocation = sub(ail, "BATCHALLOCATIONS.LIST")
+            sub(allocation, "GODOWNNAME", batch["godown_name"])
+            sub(allocation, "BATCHNAME", batch["batch_no"])
+            sub(allocation, "DESTINATIONGODOWNNAME", batch["godown_name"])
+            sub(allocation, "AMOUNT", f"{float(batch['amount']):.2f}")
+            batch_qty = f"{batch['qty']} {unit}".strip()
+            sub(allocation, "ACTUALQTY", batch_qty)
+            sub(allocation, "BILLEDQTY", batch_qty)
+    elif godown:
         sub(ail, "GODOWNNAME", godown)
 
     aa = sub(ail, "ACCOUNTINGALLOCATIONS.LIST")
