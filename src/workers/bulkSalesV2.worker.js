@@ -673,6 +673,7 @@ const worker = new Worker(
               last_error = NULL,
               user_id = EXCLUDED.user_id,
               updated_at = NOW()
+          WHERE sales_invoice_extractions.vehicle_booking_id IS NULL
           RETURNING id;
           `,
           [companyId, company, invoiceData.customer_name, invoiceData.customer_gstin,

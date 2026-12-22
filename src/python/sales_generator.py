@@ -125,6 +125,15 @@ if str(place_of_supply).strip().isdigit():
     place_of_supply = GST_STATE_MAP.get(str(place_of_supply).strip().zfill(2), place_of_supply)
 
 line_items   = invoice.get("line_items", [])
+# Server-validated, booking-only charges. Match the Sales 1743 export:
+# positive ledger credit (not a stock item), separate from the party.
+booking_charges = invoice.get("booking_charge_entries", [])
+if not isinstance(booking_charges, list):
+    raise ValueError("Invalid booking charge entries")
+for charge in booking_charges:
+    if not str(charge.get("ledger_name") or "").strip() or not (0 < float(charge["amount"]) < float("inf")):
+        raise ValueError("Invalid booking charge ledger or amount")
+charge_amount = round(sum(round(float(c["amount"]), 2) for c in booking_charges), 2)
 # Round EACH line item first, then sum — matching exactly what gets written
 # per-item into the XML below (f"{amount:.2f}" per ALLINVENTORYENTRIES.LIST
 # entry). Summing the raw, unrounded amounts and rounding once at the end
@@ -155,6 +164,7 @@ else:
     grand_total = round(
         abs(
             sales_amount +
+            charge_amount +
             cgst_amount +
             sgst_amount +
             igst_amount -
@@ -176,6 +186,7 @@ else:
 # that's about to be posted:
 calculated = round(
     sales_amount +
+    charge_amount +
     cgst_amount +
     sgst_amount +
     igst_amount -
@@ -184,6 +195,8 @@ calculated = round(
     2
 )
 true_round_off = round(grand_total - calculated, 2)
+if booking_charges and (cgst_amount or sgst_amount or igst_amount or tds_amount or cess_amount or true_round_off):
+    raise ValueError("Booking charge XML requires a reconciled zero-tax invoice")
 
 round_off_raw = invoice.get("round_off")
 
@@ -395,6 +408,13 @@ sub(plel, "LEDGERNAME",       party_name)
 sub(plel, "ISDEEMEDPOSITIVE", "yes")
 sub(plel, "ISPARTYLEDGER",    "Yes")
 sub(plel, "AMOUNT",           f"-{party_amount:.2f}")
+
+for charge in booking_charges:
+    lel = sub(vch, "LEDGERENTRIES.LIST")
+    sub(lel, "LEDGERNAME", charge["ledger_name"])
+    sub(lel, "ISDEEMEDPOSITIVE", "No")
+    sub(lel, "ISPARTYLEDGER", "No")
+    sub(lel, "AMOUNT", f"{float(charge['amount']):.2f}")
 
 # ✅ GST: positive with ISDEEMEDPOSITIVE=Yes
 if cgst_amount > 0:

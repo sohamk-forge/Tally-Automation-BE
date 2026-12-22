@@ -137,6 +137,9 @@ router.post("/sales-invoices", async (req, res) => {
       });
     }
 
+    if (Object.hasOwn(invoice_data, "booking_charge_entries")) {
+      return res.status(400).json({ status: "error", message: "Use the accountant-approved booking Sales API for additional charge entries" });
+    }
     const cleanInvoiceData = JSON.parse(JSON.stringify(invoice_data));
 
     if (narration) {
@@ -333,7 +336,7 @@ router.post("/sales-invoices", async (req, res) => {
       matchedBy = "invoice_id";
       existingInvoice = await pool.query(
         `
-        SELECT id
+        SELECT id, vehicle_booking_id
         FROM app_test.sales_invoice_extractions
         WHERE id = $1
           AND company_id = $2
@@ -347,7 +350,7 @@ router.post("/sales-invoices", async (req, res) => {
       matchedBy = "invoice_no";
       existingInvoice = await pool.query(
         `
-        SELECT id
+        SELECT id, vehicle_booking_id
         FROM app_test.sales_invoice_extractions
         WHERE company_id = $1
           AND LOWER(TRIM(invoice_no)) = LOWER(TRIM($2))
@@ -374,10 +377,11 @@ router.post("/sales-invoices", async (req, res) => {
       // previous run may already have created.
       existingInvoice = await pool.query(
         `
-        SELECT id
+        SELECT id, vehicle_booking_id
         FROM app_test.sales_invoice_extractions
         WHERE company_id = $1
           AND sync_status <> 'draft'
+          AND vehicle_booking_id IS NULL
           AND LOWER(TRIM(customer_name)) = LOWER(TRIM($2))
           AND TRIM(invoice_date) = TRIM($3)
           AND (raw_json->>'grand_total')::numeric = $4
@@ -409,6 +413,10 @@ router.post("/sales-invoices", async (req, res) => {
     console.log(
       `Invoice lookup by ${matchedBy}: ${existingInvoice.rows.length ? `matched id ${existingInvoice.rows[0].id}` : "no match (will insert)"}`
     );
+
+    if (existingInvoice.rows[0]?.vehicle_booking_id != null) {
+      return res.status(409).json({status: "error", message: "Booking-linked invoice must be managed through its booking"});
+    }
 
     let invoiceId;
 
@@ -619,6 +627,9 @@ router.post("/sales-invoices/draft", async (req, res) => {
       return res.status(400).json({ status: "error", message: `Company '${company}' not found` });
     }
 
+    if (Object.hasOwn(invoice_data, "booking_charge_entries")) {
+      return res.status(400).json({ status: "error", message: "Use the accountant-approved booking Sales API for additional charge entries" });
+    }
     const rawJson = JSON.parse(JSON.stringify(invoice_data));
     const lineItems = Array.isArray(rawJson.line_items) ? rawJson.line_items : [];
     const hasContent =
@@ -647,7 +658,7 @@ router.post("/sales-invoices/draft", async (req, res) => {
         UPDATE app_test.sales_invoice_extractions
         SET customer_name = $1, gstin = $2, invoice_date = $3, godown_name = $4,
             raw_json = $5, user_id = $6, updated_at = NOW()
-        WHERE id = $7 AND company_id = $8 AND sync_status = 'draft'
+        WHERE id = $7 AND company_id = $8 AND sync_status = 'draft' AND vehicle_booking_id IS NULL
         RETURNING id
         `,
         [...fields, invoice_id, companyId]
@@ -961,6 +972,7 @@ router.delete("/sales-invoice-delete", async (req, res) => {
       SELECT id
       FROM app_test.sales_invoice_extractions
       WHERE id = ANY($1)
+        AND vehicle_booking_id IS NULL
         AND company_id IN (${ownedCompaniesSql("$2")})
       `,
       [invoice_ids, userId]
@@ -1257,7 +1269,7 @@ router.post("/sales-invoices/resolve-missing-item", async (req, res) => {
       `
       SELECT id, raw_json
       FROM app_test.sales_invoice_extractions
-      WHERE id = ANY($1) AND company_id = $2
+      WHERE id = ANY($1) AND company_id = $2 AND vehicle_booking_id IS NULL
       `,
       [invoice_ids, companyId]
     );
@@ -1437,7 +1449,7 @@ router.post("/sales-invoices/resolve-missing-ledger", async (req, res) => {
       `
       SELECT id, raw_json
       FROM app_test.sales_invoice_extractions
-      WHERE id = ANY($1) AND company_id = $2
+      WHERE id = ANY($1) AND company_id = $2 AND vehicle_booking_id IS NULL
       `,
       [invoice_ids, companyId]
     );
@@ -1569,7 +1581,7 @@ router.post("/sales-invoices/retry-batch", async (req, res) => {
       `
       SELECT id
       FROM app_test.sales_invoice_extractions
-      WHERE id = ANY($1) AND company_id = $2 AND sync_status <> 'draft'
+      WHERE id = ANY($1) AND company_id = $2 AND sync_status <> 'draft' AND vehicle_booking_id IS NULL
       `,
       [invoice_ids, companyId]
     );
@@ -1632,7 +1644,7 @@ router.post("/sales-invoices/:id/resolve-state-mismatch", async (req, res) => {
 
     const invoiceResult = await pool.query(
       `SELECT id, raw_json, error_message, sync_status FROM app_test.sales_invoice_extractions
-       WHERE id = $1 AND company_id IN (${ownedCompaniesSql("$2")})`,
+       WHERE id = $1 AND vehicle_booking_id IS NULL AND company_id IN (${ownedCompaniesSql("$2")})`,
       [id, userId]
     );
 

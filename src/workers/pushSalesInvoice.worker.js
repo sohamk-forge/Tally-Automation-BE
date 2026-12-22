@@ -22,6 +22,7 @@ import { pushedLedgerStillInTally, pushedStockItemStillInTally } from "../utils/
 import { SAP_UPLOAD_SOURCE, checkSapSalesInvoice } from "../services/salesSapBilling.js";
 import { guardVoucherXml, buildInvoiceFailure } from "../services/voucherMastersGuard.js";
 import { normalizeStockName, prepareSalesBatchLines } from "../services/salesBatches.js";
+import { validateBookingChargeEntries } from "../services/vehicleSalesInvoice.service.js";
 
 const connection = new IORedis({
   host: process.env.REDIS_HOST || "127.0.0.1",
@@ -326,6 +327,34 @@ const worker = new Worker(
       return { salesId, status: "skipped", reason: "draft" };
     }
 
+    // Booking-specific rows represent a single immutable accounting request.
+    // Never issue a second Tally import after ANY connector attempt, including
+    // ambiguous errors; an accountant must reconcile the earlier attempt.
+    if (row.vehicle_booking_id != null) {
+      if (row.sync_status === "success") return { salesId, status: "skipped_already_posted" };
+      const attempted = await pool.query(`
+        SELECT id FROM ${DB_SCHEMA}.connector_jobs
+        WHERE job_type = 'sales_invoice' AND payload->>'invoice_id' = $1
+          AND payload->>'company_id' = $2 LIMIT 1
+      `, [String(salesId), String(row.company_id)]);
+      if (attempted.rowCount) return { salesId, status: "skipped_prior_connector_attempt" };
+      const snapshot = typeof row.vehicle_booking_snapshot === "string"
+        ? JSON.parse(row.vehicle_booking_snapshot) : row.vehicle_booking_snapshot;
+      const v = snapshot?.preview?.vehicle;
+      const active = await pool.query(`
+        SELECT 1 FROM ${DB_SCHEMA}.bookings
+        WHERE id = $1 AND company_id = $2
+          AND allocation_status IN ('allocated','approved')
+          AND chassis_no = $3 AND batch_no IS NOT DISTINCT FROM $4
+      `, [row.vehicle_booking_id, row.company_id, v?.chassis_no, v?.batch_no ?? null]);
+      if (!active.rowCount) {
+        await pool.query(`UPDATE ${DB_SCHEMA}.sales_invoice_extractions
+          SET sync_status = 'failed', error_message = 'Booking allocation changed; reconcile before posting'
+          WHERE id = $1`, [salesId]);
+        return { salesId, status: "failed" };
+      }
+    }
+
     // Read from the row, not job.data — startup recovery re-enqueues with
     // just { salesId }, no rich job payload, so the row is the source of
     // truth for who requested this push.
@@ -491,7 +520,32 @@ const worker = new Worker(
         lineItemNames: (invoice.line_items || []).map((i) => i.item_name || i.stock_name || i.name)
       });
 
+      if (row.vehicle_booking_id != null && mapping.sales_ledger !== invoice.sales_ledger) {
+        throw new Error("Booking Sales ledger mapping changed after accountant approval");
+      }
+      const chargeSnapshot = typeof row.vehicle_booking_snapshot === "string"
+        ? JSON.parse(row.vehicle_booking_snapshot) : row.vehicle_booking_snapshot;
+      const bookingCharges = validateBookingChargeEntries(invoice, row.vehicle_booking_id, chargeSnapshot, mapping);
+      if (bookingCharges.length) {
+        // Do not silently change the accountant-approved ledger if a mapping
+        // or synced master was renamed/deactivated between queue and import.
+        const { rows: currentMappings } = await pool.query(`
+          SELECT m.charge_type, m.ledger_name
+          FROM ${DB_SCHEMA}.vehicle_sales_charge_mappings m
+          WHERE m.company_id = $1 AND m.is_active = TRUE
+            AND EXISTS (SELECT 1 FROM ${DB_SCHEMA}.all_ledger_details l
+              WHERE l.company_id = m.company_id AND l.deleted_at IS NULL
+                AND l.ledger_name = m.ledger_name)
+        `, [row.company_id]);
+        for (const charge of bookingCharges) {
+          if (!currentMappings.some(m => m.charge_type === charge.charge_type && m.ledger_name === charge.ledger_name))
+            throw new Error("Charge ledger missing or mapping changed after accountant approval: " + charge.charge_type);
+        }
+      }
       const validation = await validateSalesInvoice(invoice, mapping, row.company_id);
+      if (row.vehicle_booking_id != null && validation.renamedItems?.length) {
+        throw new Error("Booking stock item changed after approval; fuzzy matching not allowed");
+      }
 
       // Persist any fuzzy-match corrections regardless of whether the
       // overall invoice passed — `invoice` was already mutated in place
@@ -638,7 +692,7 @@ const worker = new Worker(
       // Not for an alter: the voucher is meant to exist, and marking it
       // "success" here would skip applying the edits.
       const isAlter = row.tally_alter_pending === true && !!row.tally_master_id;
-      if (!isAlter && Number(row.error_count || 0) > 0) {
+      if (row.vehicle_booking_id == null && !isAlter && Number(row.error_count || 0) > 0) {
         try {
           const existsXml = getSalesVoucherExistsXML(row.company_name, row.invoice_no);
           const existsResponseXml = await sendToTallyViaConnector(
@@ -783,6 +837,7 @@ const worker = new Worker(
         ...invoice,
         ...batchCompanyDetails,
         line_items: salesLines,
+        booking_charge_entries: bookingCharges,
 
         voucher_number: assignedVoucherNumber || undefined,
 
@@ -859,6 +914,7 @@ const worker = new Worker(
         requestXml: xml,
         payload: {
           invoice_id: salesId,
+          ...(row.vehicle_booking_id != null ? { vehicle_booking_id: row.vehicle_booking_id } : {}),
           company_id: row.company_id,
           invoice_no: row.invoice_no,
           requested_by_user_id: userId

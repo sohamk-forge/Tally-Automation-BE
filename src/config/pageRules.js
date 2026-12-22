@@ -98,6 +98,7 @@ export const PAGE_RULES = [
   ["/api/vendor-gstin-mapping", ["invoices", "po"], ["invoices"]],
 
   // Sales
+  ["/api/vehicle-sales", ["sales_invoices"], ["sales_invoices"]],
   ["/api/sales-invoices", ["sales_invoices", "invoices"], ["sales_invoices"]],
   ["/api/sales-invoice-delete", ["sales_invoices"], ["sales_invoices"]],
   ["/api/bulk-sales-upload", ["sales_invoices"], ["sales_invoices"]],
@@ -139,7 +140,7 @@ export const ruleFor = (path) => {
 
 // Data that belongs to one branch. A person whose grant is only for some branches may use these pages,
 // and only for their branches. Every other page needs a company-wide grant.
-export const BRANCH_TAGGED = ["/api/bookings", "/api/receipts", "/api/customers", "/api/exchange-bikes", "/api/vehicle-gate-passes"];
+export const BRANCH_TAGGED = ["/api/vehicle-sales", "/api/bookings", "/api/receipts", "/api/customers", "/api/exchange-bikes", "/api/vehicle-gate-passes"];
 
 // Exact list paths whose handler reads req.branchScope and filters by it.
 export const BRANCH_FILTERED_LISTS = ["/api/bookings", "/api/receipts", "/api/receipts/accounts", "/api/customers/onboarding"];
@@ -147,6 +148,7 @@ export const BRANCH_FILTERED_LISTS = ["/api/bookings", "/api/receipts", "/api/re
 // Single records: the table and the id in the path. The record's branch is checked against the grant.
 // Order matters: the first match wins.
 export const ROW_TABLES = [
+  [/^\/api\/vehicle-sales\/bookings\/(\d+)/, "bookings"],
   [/^\/api\/vehicle-gate-passes\/by-booking\/(\d+)/, "bookings"],
   [/^\/api\/bookings\/(\d+)/, "bookings"],
   [/^\/api\/receipts\/(\d+)/, "receipts"],
