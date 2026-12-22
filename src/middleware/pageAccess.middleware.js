@@ -78,7 +78,8 @@ const memberDecision = async ({ req, path, need, level, access, companyId }) => 
 
   // A Tally voucher carries no branch, only ledger names. A branch-limited person may post one only when
   // its cash ledger is the Tally cash ledger of one of their branches.
-  if (req.method === "POST" && path === "/api/v1/voucher/create") {
+  const postsCash = path === "/api/v1/voucher/create" || /^\/api\/v1\/cash-vouchers\/[^/]+\/push$/.test(path);
+  if (req.method === "POST" && postsCash) {
     // Banking, ledger and invoice users post company vouchers; only cash-only roles are tied to a cash ledger.
     const companyVoucherUser = ["banking", "ledgers", "invoices", "sales_invoices"].some((k) => {
       const g = access.get(k);

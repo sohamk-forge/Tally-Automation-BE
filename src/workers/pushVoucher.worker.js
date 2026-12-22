@@ -20,6 +20,7 @@ import { ensureVoucherNumber } from "../services/voucherNumbering.service.js";
 import { checkCompanyReady } from "../services/companyProfile.service.js";
 import { getNarrationSettings } from "../services/bankNarration.service.js";
 import { placeNarration } from "../services/bankNarrationRules.js";
+import { withoutBankAllocations } from "../services/cashVoucherRules.js";
 
 const connection = new IORedis({
   host: process.env.REDIS_HOST || "127.0.0.1",
@@ -426,11 +427,21 @@ const worker = new Worker(
       // themselves on import — without a number the voucher lands in Import
       // Exceptions. Assigned once and saved, so a retry reuses it.
       const voucherNumber = await ensureVoucherNumber(voucher);
-      // Bank statement rows put the narration where the Banking page settings say.
+      // Cash day voucher: its own note goes at the bottom, and Cash has no bank details.
+      let voucherNarration = "";
+      if (voucher.cash_voucher_id) {
+        const day = await pool.query(
+          `SELECT narration FROM app_test.cash_payment_vouchers WHERE id = $1`,
+          [voucher.cash_voucher_id]
+        );
+        voucherNarration = day.rows[0]?.narration || "";
+      }
+      // The narration goes where the company's narration settings say.
       const placed = placeNarration({
         settings: await getNarrationSettings(voucher.company_id),
         group,
-        ledgers
+        ledgers: voucher.cash_voucher_id ? withoutBankAllocations(ledgers) : ledgers,
+        voucherNarration
       });
       const payload = {
         company: voucher.company_name,

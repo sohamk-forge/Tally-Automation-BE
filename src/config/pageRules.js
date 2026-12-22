@@ -61,6 +61,7 @@ export const PAGE_RULES = [
   ["/api/vehicle-gate-passes", ["delivery_tracker"], ["delivery_tracker"]],
 
   // Cash, UPI and daybook
+  ["/api/v1/cash-vouchers", ["cash_receipt", "upi_payment", "daybook"], ["cash_receipt", "upi_payment"]],
   ["/api/receipts", ["cash_receipt", "upi_payment", "daybook"], ["cash_receipt", "upi_payment"]],
 
   // Ledgers, banking and groups

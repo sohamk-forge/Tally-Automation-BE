@@ -174,6 +174,7 @@ from "./api/godown.routes.js";
 import voucherTypesRoutes
 from "./api/voucherTypes.routes.js";
 import bankingSettingsRoutes from "./api/bankingSettings.routes.js";
+import cashVoucherRoutes from "./api/cashVoucher.routes.js";
 
 import bulkSalesUploadRoutes
  from "./api/bulkSalesUpload.routes.js";
@@ -717,6 +718,8 @@ app.use(
    VOUCHER APIs
 ================================= */
 app.use("/api/v1/voucher", ...requireSessionAndCompany(), voucherRoutes);
+
+app.use("/api/v1/cash-vouchers", ...requireSessionAndCompany(), cashVoucherRoutes);
 
 app.use("/api/v1/sales", ...requireSessionAndCompany(), salesAccountRoutes);
 

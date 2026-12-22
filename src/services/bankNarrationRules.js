@@ -1,5 +1,5 @@
-// Where a bank statement voucher's narration goes in Tally: at the bottom of the voucher,
-// under a ledger line, both, or nowhere. No database here so the rules can be tested on
+// Where a Payment / Receipt / Contra voucher's narration goes in Tally: at the bottom of the
+// voucher, under a ledger line, both, or nowhere. No database here so the rules can be tested on
 // their own; bankNarration.service.js loads and saves the choice.
 
 export const VOUCHER_TYPES = ["payment", "receipt", "contra"];
@@ -21,20 +21,21 @@ export function normalizeSettings(saved) {
 
 // group: the voucher row, or all rows of a clubbed voucher (leader first).
 // A club has one party line per row, in the same order, followed by the bank line.
-// Only rows that came from an uploaded statement (file_name) follow the setting.
-export function placeNarration({ settings, group, ledgers }) {
+// voucherNarration: the note for the whole voucher (cash day voucher); else the row texts.
+export function placeNarration({ settings, group, ledgers, voucherNarration }) {
   const leader = group[0];
   const texts = group.map((v) => v.narration || "");
   const joined = group.length > 1 ? texts.filter(Boolean).join(" | ") : texts[0];
   const setting = settings?.[leader.voucher_type];
 
-  if (!leader.file_name || !setting) return { narration: joined, ledgers };
+  const whole = String(voucherNarration || "").trim() || joined;
+  if (!setting) return { narration: whole, ledgers };
 
   const bottom = setting.place === "bottom" || setting.place === "both";
   const under = setting.place === "ledger" || setting.place === "both";
 
   return {
-    narration: bottom ? joined : "",
+    narration: bottom ? whole : "",
     ledgers: !under ? ledgers : ledgers.map((ledger, i) => {
       const isBank = ledger.ledger_name === leader.bank_ledger;
       if (setting.line !== "both" && setting.line !== (isBank ? "bank" : "party")) return ledger;
