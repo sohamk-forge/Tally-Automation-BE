@@ -111,8 +111,8 @@ export async function upsertStockItemFromPush(client, pushStockItemId) {
   await client.query(
     `INSERT INTO app_test.stock_group_summary
        (company_id, company_name, group_name, item_name, hsn_code, quantity, stock_value,
-        unit, gst_rate, cgst_rate, sgst_rate, igst_rate, gst_applicable)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+        unit, gst_rate, cgst_rate, sgst_rate, igst_rate, gst_applicable, batchwise_enabled)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, false)`,
     [
       item.company_id, item.company_name, item.parent_group || null, name, item.hsn_code || null,
       Number(item.opening_quantity) || 0, Number(item.opening_value) || 0,

@@ -1126,6 +1126,7 @@ export const getStockGroupSummaryXML = (company) => {
             <NATIVEMETHOD>BaseUnits</NATIVEMETHOD>
             <NATIVEMETHOD>ClosingBalance</NATIVEMETHOD>
             <NATIVEMETHOD>ClosingValue</NATIVEMETHOD>
+            <NATIVEMETHOD>IsBatchWiseOn</NATIVEMETHOD>
             ${gstRateMethods("StockItem")}
           </COLLECTION>
         </TDLMESSAGE>

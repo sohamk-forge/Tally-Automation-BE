@@ -177,25 +177,41 @@ def sub(parent, tag, text=""):
 # =========================================
 envelope = Element("ENVELOPE")
 
+# The worker supplies the stock master's verified batch setting per item.
+# Only vouchers containing a batch-enabled item use the new import envelope.
+# A mixed voucher has one envelope, with allocations only on its batch lines.
+has_batch_items = any(item.get("batchwise_enabled") is True for item in line_items)
 header = sub(envelope, "HEADER")
-sub(header, "VERSION",      "1")
-sub(header, "TALLYREQUEST", "Import")
-sub(header, "TYPE",         "Data")
-sub(header, "ID",           "Vouchers")
+body = None
+if has_batch_items:
+    sub(header, "TALLYREQUEST", "Import Data")
+    body = sub(envelope, "BODY")
+    imp = sub(body, "IMPORTDATA")
+    request_desc = sub(imp, "REQUESTDESC")
+    sub(request_desc, "REPORTNAME", "Vouchers")
+    sv = sub(request_desc, "STATICVARIABLES")
+    sub(sv, "SVCURRENTCOMPANY", COMPANY_NAME)
+    request_data = sub(imp, "REQUESTDATA")
+    tm = sub(request_data, "TALLYMESSAGE")
+else:
+    # Original non-batch purchase XML, unchanged.
+    sub(header, "VERSION",      "1")
+    sub(header, "TALLYREQUEST", "Import")
+    sub(header, "TYPE",         "Data")
+    sub(header, "ID",           "Vouchers")
+    body = sub(envelope, "BODY")
+    desc = sub(body, "DESC")
+    sv = sub(desc, "STATICVARIABLES")
+    sub(sv, "SVVCHIMPORTFORMAT", "XML")
+    sub(sv, "SVCURRENTCOMPANY",  COMPANY_NAME)
+    tm = sub(desc, "TALLYMESSAGE")
 
-body = sub(envelope, "BODY")
-desc = sub(body, "DESC")
-
-sv = sub(desc, "STATICVARIABLES")
-sub(sv, "SVVCHIMPORTFORMAT", "XML")
-sub(sv, "SVCURRENTCOMPANY",  COMPANY_NAME)
-
-tm = sub(desc, "TALLYMESSAGE")
 tm.set("xmlns:UDF", "TallyUDF")
-
 vch = sub(tm, "VOUCHER")
 vch.set("VCHTYPE", "Purchase")
 vch.set("ACTION",  "Create")
+if has_batch_items:
+    vch.set("OBJVIEW", "Invoice Voucher View")
 
 sub(vch, "DATE",                        date)
 sub(vch, "VCHSTATUSDATE",               date)
@@ -226,6 +242,23 @@ if party_country:
 if place_of_supply:
     sub(vch, "PLACEOFSUPPLY", place_of_supply)
 
+if has_batch_items:
+    sub(vch, "PARTYMAILINGNAME", party_name)
+    if invoice.get("company_gstin"):
+        sub(vch, "CMPGSTIN", invoice["company_gstin"])
+        sub(vch, "CONSIGNEEGSTIN", invoice["company_gstin"])
+    if company_state:
+        sub(vch, "CMPGSTSTATE", company_state)
+        sub(vch, "CONSIGNEESTATENAME", company_state)
+    sub(vch, "BASICBUYERNAME", COMPANY_NAME)
+    sub(vch, "PERSISTEDVIEW", "Invoice Voucher View")
+    sub(vch, "VCHENTRYMODE", "Item Invoice")
+    # Respect existing voucher-numbering logic and do not force auto numbering.
+    # Do not infer the party's GST registration type or ITC eligibility.
+    if invoice.get("gst_registration_type"):
+        sub(vch, "GSTREGISTRATIONTYPE", invoice["gst_registration_type"])
+    if invoice.get("is_eligible_for_itc") in ("Yes", "No"):
+        sub(vch, "ISELIGIBLEFORITC", invoice["is_eligible_for_itc"])
 sub(vch, "ISINVOICE", "Yes")
 sub(vch, "NARRATION", narration)
 
@@ -257,6 +290,9 @@ for item in line_items:
 
     ail = sub(vch, "ALLINVENTORYENTRIES.LIST")
     sub(ail, "STOCKITEMNAME",    name)
+    if item.get("batchwise_enabled") is True:
+        sub(ail, "GSTRATEINFERAPPLICABILITY", "As per Masters/Company")
+        sub(ail, "GSTHSNINFERAPPLICABILITY", "As per Masters/Company")
     sub(ail, "ISDEEMEDPOSITIVE", "Yes")
     # With no unit, "1560.0/" and "1.0 " are malformed and Tally drops the rate;
     # send them without the unit part so Tally uses the item's own unit.
@@ -275,7 +311,19 @@ for item in line_items:
             if text_line.strip():
                 sub(desc, "BASICUSERDESCRIPTION", text_line.strip())
 
-    if godown:
+    if item.get("batchwise_enabled") is True:
+        batches = item.get("batch_allocations") or []
+        if not batches:
+            raise ValueError(f"Batch allocations required for {name}")
+        for batch in batches:
+            allocation = sub(ail, "BATCHALLOCATIONS.LIST")
+            sub(allocation, "GODOWNNAME", batch["godown_name"])
+            sub(allocation, "BATCHNAME", batch["batch_no"])
+            sub(allocation, "DESTINATIONGODOWNNAME", batch["godown_name"])
+            sub(allocation, "AMOUNT", f"{-float(batch['amount']):.2f}")
+            sub(allocation, "ACTUALQTY", f"{batch['qty']} {unit}".strip())
+            sub(allocation, "BILLEDQTY", f"{batch['qty']} {unit}".strip())
+    elif godown:
         sub(ail, "GODOWNNAME", godown)
 
     aa = sub(ail, "ACCOUNTINGALLOCATIONS.LIST")

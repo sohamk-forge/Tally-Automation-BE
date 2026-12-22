@@ -16,6 +16,7 @@ import { guardVoucherXml, buildInvoiceFailure } from "../services/voucherMasters
 import { isNonGstCompany } from "../services/companyGstStatus.service.js";
 import { checkCompanyReady } from "../services/companyProfile.service.js";
 import { ensureInvoiceVoucherNumber } from "../services/voucherNumbering.service.js";
+import { normalizeStockName, preparePurchaseBatchLines } from "../services/purchaseBatches.js";
 
 const connection = new IORedis({
   host: process.env.REDIS_HOST || "127.0.0.1",
@@ -496,6 +497,28 @@ const worker = new Worker(
       const companyState = String(companyDetails.rows[0]?.state || "").trim();
       const companyGstin = String(companyDetails.rows[0]?.gstin || "").trim();
 
+      // Fetch the actual batch setting from this company's stock master,
+      // after the existing item validation / fuzzy-name correction.
+      const linesWithUnits = await Promise.all((invoice.line_items || []).map(async (item) => ({
+        ...item,
+        unit: (item.unit || "").trim() ||
+          await lookupStockItemUnit(row.company_id, item.item_name || item.name)
+      })));
+      const stockNames = [...new Set(linesWithUnits.map(item => normalizeStockName(item.item_name || item.name)))];
+      const stockSettings = await pool.query(
+        `SELECT DISTINCT ON (regexp_replace(LOWER(TRIM(item_name)), '\\s+', ' ', 'g'))
+            regexp_replace(LOWER(TRIM(item_name)), '\\s+', ' ', 'g') AS stock_key, batchwise_enabled
+         FROM ${DB_SCHEMA}.stock_group_summary
+         WHERE company_id = $1 AND deleted_at IS NULL
+           AND regexp_replace(LOWER(TRIM(item_name)), '\\s+', ' ', 'g') = ANY($2::text[])
+         ORDER BY regexp_replace(LOWER(TRIM(item_name)), '\\s+', ' ', 'g'), id DESC`,
+        [row.company_id, stockNames]
+      );
+      const batchSettings = new Map(stockSettings.rows.map(stock => [stock.stock_key, stock.batchwise_enabled]));
+      // Validate missing data and the quantity/amount totals before reserving
+      // a voucher number or creating a connector job.
+      const purchaseLines = preparePurchaseBatchLines(linesWithUnits, batchSettings, invoice.godown_name);
+
       // A Manual / "Automatic (Manual Override)" Purchase type needs the app's own voucher number
       // (the supplier's invoice number stays in REFERENCE). Automatic types get "" and Tally numbers it.
       const assignedVoucherNumber = await ensureInvoiceVoucherNumber({ table: "invoice_extractions", row, typeName: "Purchase" });
@@ -522,11 +545,7 @@ const worker = new Worker(
 
         // A blank unit produces RATE "1560.0/" and QTY "1.0 " that Tally
         // cannot parse (rate then shows empty) — fill it from the stock item.
-        line_items: await Promise.all((invoice.line_items || []).map(async (item) => ({
-          ...item,
-          unit: (item.unit || "").trim() ||
-            await lookupStockItemUnit(row.company_id, item.item_name || item.name)
-        }))),
+        line_items: purchaseLines,
 
         cgst_ledger: mapping.cgst_ledger,
         sgst_ledger: mapping.sgst_ledger,

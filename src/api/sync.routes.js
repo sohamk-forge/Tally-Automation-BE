@@ -1,3 +1,4 @@
+import { parseBatchwiseFlag } from "../services/purchaseBatches.js";
   import express from "express";
     import pool from "../db/index.js";
     import { sendToTallyViaConnector, createConnectorSyncJob, waitForConnectorSyncJob, CONNECTOR_NOT_PICKING_UP_CODE } from "../services/connectorSync.service.js";
@@ -2337,15 +2338,16 @@ router.get("/stock-group-summary-sync", async (req, res) => {
 
       const gstRate = igstRate;
       const gstApplicable = itemGstApplicable;
+      const batchwiseEnabled = parseBatchwiseFlag(item?.ISBATCHWISEON);
 
-      return { itemName, groupName, unit, quantity, stockValue, hsnCode, gstRate, cgstRate, sgstRate, igstRate, gstApplicable };
+      return { itemName, groupName, unit, quantity, stockValue, hsnCode, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, batchwiseEnabled };
     }
 
     let inserted = 0, updated = 0;
     const syncedItemNames = new Set();
 
     for (const item of list) {
-      const { itemName, groupName, unit, quantity, stockValue, hsnCode, gstRate, cgstRate, sgstRate, igstRate, gstApplicable } = extractItemFields(item);
+      const { itemName, groupName, unit, quantity, stockValue, hsnCode, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, batchwiseEnabled } = extractItemFields(item);
       if (itemName) syncedItemNames.add(itemName.toLowerCase());
 
       // Keyed on company_id: same-named companies (one per user pairing)
@@ -2365,10 +2367,10 @@ router.get("/stock-group-summary-sync", async (req, res) => {
           `
           UPDATE app_test.stock_group_summary
           SET company_id=$1, company_name=$2, group_name=$3, hsn_code=$4, quantity=$5, stock_value=$6,
-              unit=$7, gst_rate=$8, cgst_rate=$9, sgst_rate=$10, igst_rate=$11, gst_applicable=$12, updated_at=NOW()
-          WHERE id=$13
+              unit=$7, gst_rate=$8, cgst_rate=$9, sgst_rate=$10, igst_rate=$11, gst_applicable=$12, batchwise_enabled=$13, updated_at=NOW()
+          WHERE id=$14
           `,
-          [companyId, company, groupName, hsnCode, quantity, stockValue, unit, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, existing.rows[0].id]
+          [companyId, company, groupName, hsnCode, quantity, stockValue, unit, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, batchwiseEnabled, existing.rows[0].id]
         );
         updated++;
         continue;
@@ -2377,10 +2379,10 @@ router.get("/stock-group-summary-sync", async (req, res) => {
       await client.query(
         `
         INSERT INTO app_test.stock_group_summary
-        (company_id, company_name, group_name, item_name, hsn_code, quantity, stock_value, unit, gst_rate, cgst_rate, sgst_rate, igst_rate, gst_applicable)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+        (company_id, company_name, group_name, item_name, hsn_code, quantity, stock_value, unit, gst_rate, cgst_rate, sgst_rate, igst_rate, gst_applicable, batchwise_enabled)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
         `,
-        [companyId, company, groupName, itemName, hsnCode, quantity, stockValue, unit, gstRate, cgstRate, sgstRate, igstRate, gstApplicable]
+        [companyId, company, groupName, itemName, hsnCode, quantity, stockValue, unit, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, batchwiseEnabled]
       );
       inserted++;
     }
@@ -2398,8 +2400,8 @@ router.get("/stock-group-summary-sync", async (req, res) => {
       company,
       summary: { inserted, updated, soft_deleted: softDeleted, restored, total: list.length },
       data: list.map((item) => {
-        const { itemName, groupName, unit, quantity, stockValue, hsnCode, gstRate, cgstRate, sgstRate, igstRate, gstApplicable } = extractItemFields(item);
-        return { group_name: groupName, item_name: itemName, hsn_code: hsnCode, quantity, stock_value: stockValue, unit, gst_rate: gstRate, cgst_rate: cgstRate, sgst_rate: sgstRate, igst_rate: igstRate, gst_applicable: gstApplicable };
+        const { itemName, groupName, unit, quantity, stockValue, hsnCode, gstRate, cgstRate, sgstRate, igstRate, gstApplicable, batchwiseEnabled } = extractItemFields(item);
+        return { group_name: groupName, item_name: itemName, hsn_code: hsnCode, quantity, stock_value: stockValue, unit, gst_rate: gstRate, cgst_rate: cgstRate, sgst_rate: sgstRate, igst_rate: igstRate, gst_applicable: gstApplicable, batchwise_enabled: batchwiseEnabled };
       })
     });
   } catch (err) {

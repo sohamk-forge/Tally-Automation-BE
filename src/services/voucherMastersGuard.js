@@ -27,13 +27,14 @@ import { normName, pushedLedgerStillInTally, pushedStockItemStillInTally } from 
 // Tally's built-in godown — always present, never in our synced list.
 const DEFAULT_GODOWN = "main location";
 
-const MASTER_TAG = /<(LEDGERNAME|PARTYLEDGERNAME|STOCKITEMNAME|GODOWNNAME)(?:\s*\/>|\s*>([\s\S]*?)<\/\1\s*>)/g;
+const MASTER_TAG = /<(LEDGERNAME|PARTYLEDGERNAME|STOCKITEMNAME|GODOWNNAME|DESTINATIONGODOWNNAME)(?:\s*\/>|\s*>([\s\S]*?)<\/\1\s*>)/g;
 
 const TAG_KIND = {
   LEDGERNAME: "ledger",
   PARTYLEDGERNAME: "ledger",
   STOCKITEMNAME: "stockItem",
-  GODOWNNAME: "godown"
+  GODOWNNAME: "godown",
+  DESTINATIONGODOWNNAME: "godown"
 };
 
 const exactKey = (s) => String(s).trim().toLowerCase();

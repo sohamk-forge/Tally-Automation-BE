@@ -132,7 +132,7 @@ router.get("/stock/group-summary", async (req, res) => {
       SELECT
         company_name, group_name, item_name, hsn_code,
         quantity, stock_value, gst_rate, cgst_rate, sgst_rate, igst_rate,
-        rate, created_at
+        rate, created_at, batchwise_enabled
       FROM ${DB_SCHEMA}.stock_group_summary
       WHERE company_id = $1 AND deleted_at IS NULL
       ORDER BY id DESC
