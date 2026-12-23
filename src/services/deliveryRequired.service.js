@@ -254,6 +254,17 @@ export function renderIssuedGatePass(pass) {
         <!-- Vehicle Details -->
         <section class="vehicle-details">
 
+          <div class="detail-row">
+
+                <span class="label">Model</span>
+                <span>:</span>
+
+                <strong class="value">
+                    ${escapeHtml(view.vehicle_model)}
+                </strong>
+
+            </div>
+
             <div class="detail-row">
 
                 <span class="label">Chassis Number</span>
@@ -261,17 +272,6 @@ export function renderIssuedGatePass(pass) {
 
                 <strong class="value">
                     ${escapeHtml(view.chassis_no)}
-                </strong>
-
-            </div>
-
-            <div class="detail-row">
-
-                <span class="label">Model</span>
-                <span>:</span>
-
-                <strong class="value">
-                    ${escapeHtml(view.vehicle_model)}
                 </strong>
 
             </div>
