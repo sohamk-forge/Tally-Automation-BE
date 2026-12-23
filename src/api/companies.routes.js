@@ -4,7 +4,7 @@ import { resolveUserId } from "../utils/resolveUserId.js";
 import { getCompanyMemberRole, checkSeatAvailable } from "../utils/companyMembers.js";
 import { PAGE_KEYS, EDITABLE_PAGE_KEYS, ADMIN_ONLY_PAGE_KEYS, EDITABLE_ROLES, getRolePermissionMatrix, getEnabledPagesForRole } from "../utils/pagePermissions.js";
 import { getEnabledFeatureKeys } from "../utils/featureFlags.js";
-import { getMemberPages } from "../services/itTeam.service.js";
+import { getMemberPages, getMemberEditPages } from "../services/itTeam.service.js";
 import { withFinancialYears } from "../services/companyFinancialYears.service.js";
 
 import { DB_SCHEMA } from "../config/db.js";
@@ -381,12 +381,17 @@ router.get("/:id/my-role", async (req, res) => {
         ? await getMemberPages(userId, req.params.id)
         : await getEnabledPagesForRole(req.params.id, role);
 
+    // The pages they may change, not just open. Admin, Accountant and Staff have no view-only pages.
+    const editablePages = role === "member"
+      ? await getMemberEditPages(userId, req.params.id)
+      : enabledPages;
+
     // Paid add-ons (e.g. bulk_purchase_reconciliation) — same for every
     // role, unlike enabledPages. Piggybacked on this endpoint rather than
     // a new one since the FE already calls this once per company switch.
     const features = await getEnabledFeatureKeys(req.params.id);
 
-    return res.json({ status: "success", data: { role, enabledPages, features } });
+    return res.json({ status: "success", data: { role, enabledPages, editablePages, features } });
   } catch (err) {
     console.log("COMPANY MY ROLE ERROR:", err);
     return res.status(500).json({ status: "error", message: err.message });

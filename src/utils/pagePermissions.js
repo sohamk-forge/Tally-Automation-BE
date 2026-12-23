@@ -21,6 +21,10 @@ export const PAGE_KEYS = [
   "inventory",
   "quotation",
   "sync",
+  // Purchase Excel and Exchanges are pages in their own right: on by default for Accountant and Staff like the rest,
+  // and the admin can switch them off in Team & Access.
+  "purchase_excel",
+  "exchanges",
 ];
 
 export const EDITABLE_ROLES = ["accountant", "staff"];

@@ -45,8 +45,8 @@ export const PAGE_RULES = [
   ["/api/all-ledger-details", L, ["ledgers"]],
   ["/api/godown-stock", ["inventory", "sales_invoices", "invoices", "challans"], ["inventory"]],
   ["/api/v1/party-bills", ["banking", "invoices", "ledgers"], ["banking", "invoices"]],
-  ["/api/purchase-sales-ledgers", ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook"], ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook"]],
-  ["/api/purchase-ledgers", ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook"], ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook"]],
+  ["/api/purchase-sales-ledgers", ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook", "purchase_excel"], ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook", "purchase_excel"]],
+  ["/api/purchase-ledgers", ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook", "purchase_excel"], ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook", "purchase_excel"]],
   ["/api/sales-ledgers", ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook"], ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook"]],
 
   // Customers and vehicles
@@ -56,8 +56,8 @@ export const PAGE_RULES = [
   ["/api/finance-schemes", ["customer_onboarding", "sales_dashboard", "delivery_tracker"], ["sync"]],
   ["/api/customers", ["customer_onboarding", "delivery_tracker", "sales_dashboard"], ["customer_onboarding"]],
   ["/api/bookings", ["customer_onboarding", "delivery_tracker", "sales_dashboard"], ["customer_onboarding", "delivery_tracker"]],
-  ["/api/exchange-bikes", ["delivery_tracker", "customer_onboarding"], ["delivery_tracker"]],
-  ["/api/brokers", ["delivery_tracker", "customer_onboarding"], ["delivery_tracker"]],
+  ["/api/exchange-bikes", ["exchanges"], ["exchanges"]],
+  ["/api/brokers", ["exchanges"], ["exchanges"]],
   ["/api/vehicle-gate-passes", ["delivery_tracker"], ["delivery_tracker"]],
 
   // Cash, UPI and daybook
@@ -67,9 +67,9 @@ export const PAGE_RULES = [
   // Ledgers, banking and groups
   ["/api/ledgers", ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook"], ["ledgers"]],
   ["/api/ledger-vouchers", ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook"], ["ledgers"]],
-  ["/api/ledger-mapping", ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook"], ["ledgers", "invoices", "sales_invoices"]],
+  ["/api/ledger-mapping", ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook", "purchase_excel"], ["ledgers", "invoices", "sales_invoices"]],
   ["/api/sales-ledger-mapping", ["ledgers", "banking", "invoices", "sales_invoices", "challans", "po", "quotation", "cash_receipt", "upi_payment", "daybook"], ["ledgers", "sales_invoices"]],
-  ["/api/purchase-ledger", ["invoices", "po"], ["ledgers", "invoices"]],
+  ["/api/purchase-ledger", ["invoices", "po", "purchase_excel"], ["ledgers", "invoices"]],
   ["/api/sales-ledger", ["sales_invoices"], ["ledgers", "sales_invoices"]],
   ["/api/all-ledger-details", ["ledgers"], ["ledgers"]],
   ["/api/all-parent-groups", ["ledgers"], ["ledgers"]],
@@ -84,18 +84,18 @@ export const PAGE_RULES = [
   ["/api/pdf-service", ["banking", "invoices"], ["banking", "invoices"]], // bank statement uploads
 
   // Inventory and purchase
-  ["/api/godowns", ["inventory", "challans", "invoices", "sales_invoices"], ["inventory"]],
-  ["/api/stock", ["inventory", "challans", "invoices", "sales_invoices", "po", "quotation"], ["inventory"]],
+  ["/api/godowns", ["inventory", "challans", "invoices", "sales_invoices", "purchase_excel"], ["inventory"]],
+  ["/api/stock", ["inventory", "challans", "invoices", "sales_invoices", "po", "quotation", "purchase_excel"], ["inventory"]],
   ["/api/sales-items", ["sales_invoices", "quotation", "challans"], ["sales_invoices"]],
   ["/api/push-stock-item", ["inventory", "invoices", "sales_invoices"], ["inventory", "invoices", "sales_invoices"]],
   ["/api/bulk-stock-upload", ["inventory"], ["inventory"]],
-  ["/api/invoice", ["invoices", "po", "sales_invoices"], ["invoices", "po", "sales_invoices"]],
+  ["/api/invoice", ["invoices", "po", "sales_invoices", "purchase_excel"], ["invoices", "po", "sales_invoices", "purchase_excel"]],
   ["/api/gst/auth/credentials", ["gst_recon", "invoices", "sales_invoices"], ["gst_recon"]], // GSTIN on invoice headers
-  ["/api/invoices", ["invoices", "po", "sales_invoices"], ["invoices", "po", "sales_invoices"]],
+  ["/api/invoices", ["invoices", "po", "sales_invoices", "purchase_excel"], ["invoices", "po", "sales_invoices", "purchase_excel"]],
   ["/api/ocr", ["invoices"], ["invoices"]], // uploaded purchase bills
-  ["/api/bulk-purchase-upload", ["invoices", "po"], ["invoices", "po"]],
-  ["/api/purchase-validation", ["po"], ["po"]],
-  ["/api/vendor-gstin-mapping", ["invoices", "po"], ["invoices"]],
+  ["/api/bulk-purchase-upload", ["purchase_excel"], ["purchase_excel"]],
+  ["/api/purchase-validation", ["po", "purchase_excel"], ["po", "purchase_excel"]],
+  ["/api/vendor-gstin-mapping", ["purchase_excel"], ["purchase_excel"]],
 
   // Sales
   ["/api/vehicle-sales", ["sales_invoices"], ["sales_invoices"]],
@@ -108,8 +108,8 @@ export const PAGE_RULES = [
   ["/api/gst", ["gst_recon"], ["gst_recon"]],
 
   // Tally pushes (a voucher or push is allowed for the pages that create that kind of entry)
-  ["/api/push", ["banking", "inventory", "invoices", "sales_invoices", "cash_receipt", "upi_payment", "ledgers", "challans", "quotation"],
-    ["banking", "inventory", "invoices", "sales_invoices", "cash_receipt", "upi_payment", "ledgers", "challans", "quotation"]],
+  ["/api/push", ["banking", "inventory", "invoices", "sales_invoices", "cash_receipt", "upi_payment", "ledgers", "challans", "quotation", "purchase_excel"],
+    ["banking", "inventory", "invoices", "sales_invoices", "cash_receipt", "upi_payment", "ledgers", "challans", "quotation", "purchase_excel"]],
   ["/api/v1/voucher", ["cash_receipt", "upi_payment", "banking", "daybook", "ledgers", "sales_invoices", "invoices"], ["cash_receipt", "upi_payment", "banking"]],
 
   // Challans, quotations, proforma
@@ -141,6 +141,14 @@ export const ruleFor = (path) => {
       ["cash_receipt", "upi_payment"],
       ["cash_receipt", "upi_payment"]
     ];
+  }
+
+  // Exchanges: the trade-in approval screen works on bookings, so these paths also open for the Exchanges page.
+  if (/^\/api\/bookings\/exchange-pending\/?$/.test(path)) {
+    return [["exchanges"], ["exchanges"]];
+  }
+  if (/^\/api\/bookings\/\d+\/exchange-(approval|revision)\/?$/.test(path)) {
+    return [["exchanges"], ["exchanges"]];
   }
 
   const hit = SORTED.find(

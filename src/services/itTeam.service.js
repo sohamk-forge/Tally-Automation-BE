@@ -439,6 +439,20 @@ export const getMemberPages = async (userId, companyId) => {
   return rows.map((r) => r.page_key);
 };
 
+// The subset of those pages they may also change. The screen uses it to show a view-only page as read-only;
+// the server refuses the change itself either way (config/pageRules.js).
+export const getMemberEditPages = async (userId, companyId) => {
+  const { rows } = await pool.query(
+    `SELECT DISTINCT rp.page_key
+     FROM ${S}.member_roles m
+     JOIN ${S}.roles r ON r.id = m.role_id AND r.is_active
+     JOIN ${S}.role_pages rp ON rp.role_id = r.id AND rp.can_view AND rp.can_edit
+     WHERE m.user_id = $1 AND m.company_id = $2 AND m.revoked_at IS NULL`,
+    [userId, companyId]
+  );
+  return rows.map((r) => r.page_key);
+};
+
 /* ---------- branches ---------- */
 
 const duplicate = (err, message) => (err.code === "23505" ? new ItError(409, message) : err);

@@ -18,7 +18,8 @@
     "migrate:users-to-supertokens": "node scripts/migrate-users-to-supertokens.js",
     "deploy": "git pull && npm install && npm run migrate:latest && (pm2 reload tally-backend --update-env || pm2 start src/server.js --name tally-backend)",
     "test:ocr": "node --test --test-force-exit test/ocr/*.test.mjs",
-    "test:admin": "node --test --test-force-exit --test-concurrency=1 test/admin/*.test.mjs"
+    "test:admin": "node --test --test-force-exit --test-concurrency=1 test/admin/*.test.mjs",
+    "test:access": "node --test --test-force-exit test/access/*.test.mjs"
   },
   "dependencies": {
     "@bull-board/api": "^7.1.5",
