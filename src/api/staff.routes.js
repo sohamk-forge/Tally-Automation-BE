@@ -188,7 +188,39 @@ router.get("/present", async (req, res) => {
         a.source,
         a.is_manual_override,
 
-        NULL::integer AS open_job_count
+        CASE
+    WHEN e.role = 'advisor' THEN (
+
+        SELECT COUNT(*)::integer
+
+        FROM app_test.job_cards jc
+
+        WHERE jc.company_id = e.company_id
+            AND jc.branch_id = e.branch_id
+            AND jc.advisor_id = e.id
+            AND jc.status IN (
+                'INSPECTION',
+                'QUOTE_SENT'
+            )
+
+    )
+
+    WHEN e.role = 'mechanic' THEN (
+
+        SELECT COUNT(*)::integer
+
+        FROM app_test.job_cards jc
+
+        WHERE jc.company_id = e.company_id
+            AND jc.branch_id = e.branch_id
+            AND jc.mechanic_id = e.id
+            AND jc.status = 'ON_BAY'
+
+    )
+
+    ELSE 0
+
+END AS open_job_count
 
       FROM app_test.employees e
 
@@ -259,7 +291,7 @@ router.get("/present", async (req, res) => {
 
       },
 
-      open_job_count_available: false,
+      open_job_count_available: true,
 
       total: rows.length,
       data: rows

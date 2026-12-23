@@ -134,7 +134,20 @@ const SORTED = [...PAGE_RULES].sort((a, b) => b[0].length - a[0].length);
 
 // Returns [readRule, writeRule] for a path, or null when no entry covers it.
 export const ruleFor = (path) => {
-  const hit = SORTED.find(([prefix]) => path === prefix || path.startsWith(prefix + "/"));
+
+  // Service module - payment confirmation
+  if (/^\/api\/jobs\/\d+\/payment-received\/?$/.test(path)) {
+    return [
+      ["cash_receipt", "upi_payment"],
+      ["cash_receipt", "upi_payment"]
+    ];
+  }
+
+  const hit = SORTED.find(
+    ([prefix]) =>
+      path === prefix || path.startsWith(prefix + "/")
+  );
+
   return hit ? [hit[1], hit[2]] : null;
 };
 
