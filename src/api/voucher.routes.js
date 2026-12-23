@@ -1628,6 +1628,174 @@ router.put("/party-ledger", async (req, res) => {
 /* ===========================
    BACKWARD-COMPATIBLE ALIASES (temporary)
 =========================== */
+/* ===========================
+   PDF STATEMENT ROWS → VOUCHERS
+   PDF transactions live only in the OCR service, so they have no voucher id.
+   Before they can be pushed to Tally they are materialised here as
+   WAITING_LEDGER contra_vouchers rows (file_name NULL, so they never show up
+   as Excel statements), then sent through the normal bulk-party-ledger path.
+   Idempotent: the same row finds its existing voucher instead of adding one.
+   Body: { company_id, bank_ledger, rows: [{ row_id, date: "DD-MM-YYYY",
+   narration, amount, drcr: "Dr"|"Cr" }] } → { success, ids: { row_id: voucher_id } }
+=========================== */
+const PDF_ROW_DATE = /^(\d{2})-(\d{2})-(\d{4})$/;
+
+function parsePdfRow(r) {
+  const rowId = String(r?.row_id ?? "");
+  const m = PDF_ROW_DATE.exec(String(r?.date ?? "").trim());
+  const amount = Number(String(r?.amount ?? "").replace(/,/g, ""));
+  const drcr = r?.drcr === "Cr" ? "CREDIT" : r?.drcr === "Dr" ? "DEBIT" : null;
+  if (!rowId || !m || !(amount > 0) || !drcr) return { rowId: rowId || null, bad: true };
+  return {
+    rowId,
+    txnDate: `${m[3]}-${m[2]}-${m[1]}`,
+    amount,
+    drcr,
+    narration: r.narration && r.narration !== "—" ? String(r.narration) : ""
+  };
+}
+
+async function userOwnsCompany(userId, companyId) {
+  const r = await db.query(
+    `SELECT 1 WHERE $2::int IN (${ownedCompaniesSql("$1")})`,
+    [userId, companyId]
+  );
+  return r.rows.length > 0;
+}
+
+router.post("/pdf-ingest", async (req, res) => {
+  try {
+    const userId = await resolveUserId(req);
+    if (!userId) {
+      return res.status(404).json({ success: false, message: "No profile found for this account" });
+    }
+
+    const { company_id, bank_ledger, rows } = req.body || {};
+
+    if (!Number.isInteger(Number(company_id)) || !String(bank_ledger || "").trim() || !Array.isArray(rows) || !rows.length) {
+      return res.status(400).json({
+        success: false,
+        message: "company_id, bank_ledger and a non-empty rows[] are required"
+      });
+    }
+    if (rows.length > 2000) {
+      return res.status(400).json({ success: false, message: "Too many rows in one request" });
+    }
+    const companyId = Number(company_id);
+    if (!(await userOwnsCompany(userId, companyId))) {
+      return res.status(403).json({ success: false, message: "You do not have access to this company" });
+    }
+
+    const co = await db.query(`SELECT name FROM ${DB_SCHEMA}.companies WHERE id = $1`, [companyId]);
+    const companyName = co.rows[0]?.name || null;
+
+    const ids = {};
+    const invalid = [];
+    const claimed = new Set(); // identical rows in one statement map to distinct vouchers
+
+    for (const raw of rows) {
+      const p = parsePdfRow(raw);
+      if (p.bad) {
+        invalid.push({ id: p.rowId, reason: "Row needs row_id, a DD-MM-YYYY date, a positive amount and Dr/Cr" });
+        continue;
+      }
+
+      const existing = await db.query(
+        `SELECT id FROM ${DB_SCHEMA}.contra_vouchers
+         WHERE company_id = $1 AND bank_ledger = $2 AND file_name IS NULL
+           AND voucher_date = $3 AND amount = $4 AND debit_credit = $5
+           AND narration IS NOT DISTINCT FROM $6
+           AND split_parent_id IS NULL
+           AND status IN ('WAITING_LEDGER', 'FAILED')
+         ORDER BY id ASC`,
+        [companyId, bank_ledger, p.txnDate, p.amount, p.drcr, p.narration]
+      );
+      const reuse = existing.rows.find(x => !claimed.has(String(x.id)));
+      if (reuse) {
+        claimed.add(String(reuse.id));
+        ids[p.rowId] = reuse.id;
+        continue;
+      }
+
+      const ins = await db.query(
+        `INSERT INTO ${DB_SCHEMA}.contra_vouchers
+         (company_id, company_name, voucher_date, bank_ledger, amount, narration,
+          debit_credit, voucher_type, party_ledger, status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,NULL,NULL,'WAITING_LEDGER')
+         RETURNING id`,
+        [companyId, companyName, p.txnDate, bank_ledger, p.amount, p.narration, p.drcr]
+      );
+      claimed.add(String(ins.rows[0].id));
+      ids[p.rowId] = ins.rows[0].id;
+    }
+
+    if (!Object.keys(ids).length) {
+      return res.status(400).json({ success: false, message: "None of the rows could be prepared for Tally", invalid });
+    }
+    return res.json({ success: true, ids, invalid });
+  } catch (err) {
+    console.error("PDF INGEST ERROR:", err);
+    return res.status(500).json({ success: false, message: "Could not prepare PDF transactions for Tally" });
+  }
+});
+
+/* PDF rows that were split earlier come back as their parts.
+   Same body as /pdf-ingest → { success, splits: { row_id: { parentId, children: [...] } } }.
+   Read-only: never creates vouchers. */
+router.post("/pdf-split-lookup", async (req, res) => {
+  try {
+    const userId = await resolveUserId(req);
+    if (!userId) {
+      return res.status(404).json({ success: false, message: "No profile found for this account" });
+    }
+
+    const { company_id, bank_ledger, rows } = req.body || {};
+    if (!Number.isInteger(Number(company_id)) || !String(bank_ledger || "").trim() || !Array.isArray(rows)) {
+      return res.status(400).json({ success: false, message: "company_id, bank_ledger and rows[] are required" });
+    }
+    if (rows.length > 5000) {
+      return res.status(400).json({ success: false, message: "Too many rows in one request" });
+    }
+    const companyId = Number(company_id);
+    if (!(await userOwnsCompany(userId, companyId))) {
+      return res.status(403).json({ success: false, message: "You do not have access to this company" });
+    }
+
+    const splits = {};
+    const claimed = new Set();
+    for (const raw of rows) {
+      const p = parsePdfRow(raw);
+      if (p.bad) continue;
+
+      const parents = await db.query(
+        `SELECT id FROM ${DB_SCHEMA}.contra_vouchers
+         WHERE company_id = $1 AND bank_ledger = $2 AND file_name IS NULL
+           AND voucher_date = $3 AND amount = $4 AND debit_credit = $5
+           AND narration IS NOT DISTINCT FROM $6
+           AND status = 'SPLIT'
+         ORDER BY id ASC`,
+        [companyId, bank_ledger, p.txnDate, p.amount, p.drcr, p.narration]
+      );
+      const parent = parents.rows.find(x => !claimed.has(String(x.id)));
+      if (!parent) continue;
+      claimed.add(String(parent.id));
+
+      const kids = await db.query(
+        `SELECT ${SPLIT_ROW_COLUMNS} FROM ${DB_SCHEMA}.contra_vouchers
+         WHERE split_parent_id = $1 AND status IN ('WAITING_LEDGER', 'FAILED')
+         ORDER BY id ASC`,
+        [parent.id]
+      );
+      if (kids.rows.length) splits[p.rowId] = { parentId: parent.id, children: kids.rows };
+    }
+
+    return res.json({ success: true, splits });
+  } catch (err) {
+    console.error("PDF SPLIT LOOKUP ERROR:", err);
+    return res.status(500).json({ success: false, message: "Could not look up PDF splits" });
+  }
+});
+
 router.put("/bulk-party-ledger", async (req, res) => {
   try {
     const userId = await resolveUserId(req);
