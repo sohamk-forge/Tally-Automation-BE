@@ -74,24 +74,238 @@ const escapeHtml = (value) => String(value ?? "—")
 // Optional browser-printable view of the existing issued gate pass, not a new pass.
 export function renderIssuedGatePass(pass) {
     const view = withDeliveryRequiredDisplay(pass);
-    const rows = [
-        ["Gate pass number", view.gate_pass_no],
-        ["Booking ID", view.booking_id],
-        ["Customer", view.customer_name],
-        ["Mobile", view.customer_mobile],
-        ["Address", view.customer_address],
-        ["Vehicle", view.vehicle_model],
-        ["Chassis number", view.chassis_no],
-        ["Customer-required delivery date and time", view.delivery_required_display]
-    ];
-    return `<!doctype html><html lang="en"><head><meta charset="utf-8">
-<title>Vehicle gate pass</title><style>
-body{font:15px system-ui,sans-serif;max-width:720px;margin:30px auto;padding:20px;color:#17212c}
-h1{font-size:24px}table{border-collapse:collapse;width:100%}
-th,td{padding:10px;text-align:left;border-bottom:1px solid #ccc;overflow-wrap:anywhere}
-th{width:45%}footer{margin-top:56px;display:flex;justify-content:space-between}
-@media print{body{margin:0;padding:0}}
-</style></head><body><h1>Vehicle gate pass</h1><table>${
-        rows.map(([label, value]) => `<tr><th>${escapeHtml(label)}</th><td>${escapeHtml(value)}</td></tr>`).join("")
-    }</table><footer><span>Customer signature</span><span>Authorized signature</span></footer></body></html>`;
+
+    const issuedDate = view.issued_at
+        ? new Date(view.issued_at)
+        : null;
+
+    const dateDisplay = issuedDate &&
+        !Number.isNaN(issuedDate.getTime())
+        ? new Intl.DateTimeFormat("en-GB", {
+            timeZone: "Asia/Kolkata",
+            day: "2-digit",
+            month: "short",
+            year: "2-digit"
+        }).format(issuedDate).replace(/\s+/g, "-")
+        : "—";
+
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>New Vehicle Gate Pass</title>
+
+    <style>
+        @page {
+            size: letter portrait;
+            margin: 8mm 13mm;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            max-width: 8.5in;
+            margin: 0 auto;
+            padding: 8mm 13mm;
+            color: #000;
+            font: 14px Arial, sans-serif;
+        }
+
+        .gate-pass {
+            break-inside: avoid;
+        }
+
+        .header {
+            display: grid;
+            grid-template-columns:
+                minmax(0, 1fr) auto minmax(0, 1fr);
+            align-items: start;
+            gap: 12px;
+            margin-bottom: 48px;
+        }
+
+        .pass-no, .issue-date {
+            font-weight: bold;
+            font-size: 12px;
+            overflow-wrap: anywhere;
+        }
+
+        .issue-date {
+            text-align: right;
+        }
+
+        h1 {
+            font-size: 24px;
+            margin: 0;
+            text-align: center;
+        }
+
+        .detail-row {
+            display: grid;
+            grid-template-columns:
+                160px 12px minmax(0, 1fr);
+            align-items: start;
+            margin: 6px 0;
+        }
+
+        .label {
+            font-weight: bold;
+        }
+
+        .value {
+            overflow-wrap: anywhere;
+        }
+
+        .address-mobile {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            gap: 14px;
+            align-items: start;
+        }
+
+        .mobile {
+            font-weight: bold;
+            white-space: nowrap;
+        }
+
+        .vehicle-details {
+            border-top: 1px solid #000;
+            margin-top: 9px;
+            padding-top: 13px;
+        }
+
+        .vehicle-details .detail-row {
+            margin-bottom: 14px;
+        }
+
+        .signatures {
+            display: flex;
+            justify-content: space-between;
+            gap: 16px;
+            margin-top: 68px;
+            font-weight: bold;
+        }
+
+        @media print {
+            body {
+                max-width: none;
+                margin: 0;
+                padding: 0;
+            }
+        }
+    </style>
+</head>
+
+<body>
+    <main class="gate-pass">
+
+        <!-- Gate Pass Header -->
+        <header class="header">
+
+            <div class="pass-no">
+                No. : ${escapeHtml(view.gate_pass_no)}
+            </div>
+
+            <h1>New Vehicle Gate Pass</h1>
+
+            <div class="issue-date">
+                Date : ${escapeHtml(dateDisplay)}
+            </div>
+
+        </header>
+
+        <!-- Customer Details -->
+        <section>
+
+            <div class="detail-row">
+
+                <span class="label">Customer Name</span>
+                <span>:</span>
+
+                <strong class="value">
+                    ${escapeHtml(view.customer_name)}
+                </strong>
+
+            </div>
+
+            <div class="detail-row">
+
+                <span class="label">Address</span>
+                <span>:</span>
+
+                <div class="address-mobile">
+
+                    <span class="value">
+                        ${escapeHtml(view.customer_address)}
+                    </span>
+
+                    <span class="mobile">
+                        Mobile no.: ${escapeHtml(view.customer_mobile)}
+                    </span>
+
+                </div>
+
+            </div>
+
+        </section>
+
+        <!-- Vehicle Details -->
+        <section class="vehicle-details">
+
+            <div class="detail-row">
+
+                <span class="label">Chassis Number</span>
+                <span>:</span>
+
+                <strong class="value">
+                    ${escapeHtml(view.chassis_no)}
+                </strong>
+
+            </div>
+
+            <div class="detail-row">
+
+                <span class="label">Model</span>
+                <span>:</span>
+
+                <strong class="value">
+                    ${escapeHtml(view.vehicle_model)}
+                </strong>
+
+            </div>
+
+            ${view.delivery_required_display ? `
+                <div class="detail-row">
+
+                    <span class="label">
+                        Customer-required delivery date and time
+                    </span>
+
+                    <span>:</span>
+
+                    <span class="value">
+                        ${escapeHtml(view.delivery_required_display)}
+                    </span>
+
+                </div>
+            ` : ""}
+
+        </section>
+
+        <!-- Signatures -->
+        <footer class="signatures">
+
+            <span>Manager Signature</span>
+
+            <span>Accountant Signature</span>
+
+            <span>Customer Signature</span>
+
+        </footer>
+
+    </main>
+</body>
+</html>`;
 }
