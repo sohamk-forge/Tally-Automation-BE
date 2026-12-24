@@ -1,6 +1,7 @@
 import pool from "../db/index.js";
 import { DB_SCHEMA } from "../config/db.js";
 import { resolveUserId } from "../utils/resolveUserId.js";
+import { getCompanyMemberRole } from "../utils/companyMembers.js";
 
 /**
  * Company-level tenant guard.
@@ -238,6 +239,23 @@ export async function assertCompanyAccess(req, res, companyId) {
   const error = checkIds(access, [String(companyId ?? "").trim()]);
   if (error) {
     deny(res, error.code, error.message);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Admin-only check for actions that only a company's admin may take (for example
+ * setting vehicle prices). Passing assertCompanyAccess is not enough: Accountant,
+ * Staff and IT-configured roles can all open the company. Sends the error
+ * response and returns false unless the caller is the company's admin.
+ */
+export async function assertCompanyAdmin(req, res, companyId) {
+  if (!(await assertCompanyAccess(req, res, companyId))) return false;
+  const userId = await resolveUserId(req);
+  const role = userId ? await getCompanyMemberRole(userId, Number(companyId)) : null;
+  if (role !== "admin") {
+    deny(res, 403, "Only the company admin can do this");
     return false;
   }
   return true;

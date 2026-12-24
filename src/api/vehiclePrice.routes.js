@@ -2,7 +2,8 @@ import express from "express";
 import pool from "../db/index.js";
 import { resolveUserId } from "../utils/resolveUserId.js";
 import {
-    assertCompanyAccess
+    assertCompanyAccess,
+    assertCompanyAdmin
 } from "../middleware/companyAccess.middleware.js";
 
 const router = express.Router();
@@ -36,6 +37,11 @@ router.post("/", async (req, res) => {
                 success: false,
                 message: "Valid company_id is required"
             });
+        }
+
+        // Only the company admin may set prices. Checked before anything else is read or written.
+        if (!(await assertCompanyAdmin(req, res, company_id))) {
+            return;
         }
 
         // 2. Validate model ID
@@ -225,11 +231,6 @@ router.post("/", async (req, res) => {
               message: "Unauthenticated user"
             });
         }
-
-// Check company access
-if (!(await assertCompanyAccess(req, res, company_id))) {
-    return;
-}
 
         // 13. Insert a NEW price record on every save
         const result = await pool.query(
