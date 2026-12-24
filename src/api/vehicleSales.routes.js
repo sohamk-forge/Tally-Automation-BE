@@ -113,7 +113,7 @@ router.put("/charge-mappings", async (req, res) => {
 
 async function loadBooking(db, companyId, bookingId, lock = false) {
   const { rows } = await db.query(`
-    SELECT b.*, c.name AS customer_name, vm.name AS vehicle_model, br.tally_godown,
+    SELECT b.*, c.name AS customer_name, vm.name AS vehicle_model, vm.tally_item_name, br.tally_godown,
       co.name AS company_name
     FROM ${DB_SCHEMA}.bookings b
     JOIN ${DB_SCHEMA}.customers c ON c.id = b.customer_id AND c.company_id = b.company_id
@@ -137,6 +137,17 @@ async function authorizeBooking(req, res, db, booking, userId, companyId) {
   return true;
 }
 
+// A booking keeps the accessory's name as sold; the invoice needs its Tally item as it is named today.
+async function withTallyNames(db, companyId, accessories) {
+  if (!Array.isArray(accessories) || !accessories.length) return accessories;
+  const { rows } = await db.query(
+    `SELECT id, tally_item_name FROM ${DB_SCHEMA}.accessories WHERE company_id = $1 AND id = ANY($2::int[])`,
+    [companyId, accessories.map(item => Number(item.id)).filter(Number.isInteger)]
+  );
+  const tally = new Map(rows.map(row => [Number(row.id), row.tally_item_name]));
+  return accessories.map(item => ({ ...item, tally_item_name: tally.get(Number(item.id)) ?? null }));
+}
+
 async function loadPreview(db, companyId, booking) {
     const [mappingResult, chargeResult, godownResult] = await Promise.all([
       db.query(`SELECT * FROM ${DB_SCHEMA}.company_sales_ledger_mappings WHERE company_id = $1 LIMIT 1`, [companyId]),
@@ -145,8 +156,10 @@ async function loadPreview(db, companyId, booking) {
     ]);
     const mapping = mappingResult.rows[0] ?? null;
     const chargeMappings = new Map(chargeResult.rows.map(row => [row.charge_type, row]));
-    const accessories = typeof booking.accessories === "string" ? JSON.parse(booking.accessories) : booking.accessories;
-    const names = [booking.vehicle_model, ...(Array.isArray(accessories) ? accessories.map(item => item.name) : [])];
+    const accessories = await withTallyNames(db, companyId,
+      typeof booking.accessories === "string" ? JSON.parse(booking.accessories) : booking.accessories);
+    const names = [booking.tally_item_name || booking.vehicle_model,
+      ...(Array.isArray(accessories) ? accessories.map(item => item.tally_item_name || item.name) : [])];
     const stockResult = await db.query(`
       SELECT DISTINCT ON (regexp_replace(lower(trim(item_name)), '\\s+', ' ', 'g'))
         item_name, unit, batchwise_enabled
@@ -158,7 +171,7 @@ async function loadPreview(db, companyId, booking) {
     const ledgers = await findLedgers(db, companyId, [
       booking.customer_name, mapping?.sales_ledger, ...chargeResult.rows.map(row => row.ledger_name)
     ]);
-    const data = buildVehicleSalesPreview(booking, {
+    const data = buildVehicleSalesPreview({ ...booking, accessories }, {
       mapping, chargeMappings, ledgers, godownExists: godownResult.rows.length > 0,
       masters: new Map(stockResult.rows.map(row => [stockKey(row.item_name), row]))
     });

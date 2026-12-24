@@ -104,3 +104,17 @@ test("even fully reconciled preview does not permit voucher posting", () => {
   assert.deepEqual(result.issues, []);
   assert.equal(result.posting_ready, false);
 });
+
+test("stock lines use the mapped Tally item name", () => {
+  const b = booking(), c = context();
+  b.tally_item_name = "IQUBE S WHITE";
+  b.accessories = [{ id: 1, name: "Helmet", rate: "1000.00", tally_item_name: "HELMET ISI" }];
+  c.masters = new Map([
+    ["iqube s white", { item_name: "IQUBE S WHITE", unit: "nos", batchwise_enabled: true }],
+    ["helmet isi", { item_name: "HELMET ISI", unit: "nos", batchwise_enabled: false }]
+  ]);
+  const result = buildVehicleSalesPreview(b, c);
+  assert.deepEqual(result.stock_lines.map(line => line.tally_stock_item), ["IQUBE S WHITE", "HELMET ISI"]);
+  assert.ok(!result.issues.some(issue => issue.startsWith("Stock item not synced")));
+  assert.equal(result.vehicle.model, "TVS iQube");
+});

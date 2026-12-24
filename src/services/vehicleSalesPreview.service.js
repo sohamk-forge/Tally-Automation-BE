@@ -67,7 +67,7 @@ export function buildVehicleSalesPreview(booking, context) {
   const accessoryLines = accessories.map(item => {
     const amount = toPaise(item.rate, "accessory rate");
     optionalTotal += amount;
-    return { kind: "accessory", accessory_id: item.id, item_name: item.name, quantity: 1, booking_amount: toAmount(amount) };
+    return { kind: "accessory", accessory_id: item.id, item_name: item.tally_item_name || item.name, quantity: 1, booking_amount: toAmount(amount) };
   });
   if (snapshot.optional_accessories_total != null &&
       optionalTotal !== toPaise(snapshot.optional_accessories_total, "optional_accessories_total")) {
@@ -75,7 +75,7 @@ export function buildVehicleSalesPreview(booking, context) {
   }
 
   const stockLines = [
-    { kind: "vehicle", item_name: booking.vehicle_model, quantity: 1, booking_amount: toAmount(bikePrice), allocated_batch_no: booking.batch_no },
+    { kind: "vehicle", item_name: booking.tally_item_name || booking.vehicle_model, quantity: 1, booking_amount: toAmount(bikePrice), allocated_batch_no: booking.batch_no },
     ...accessoryLines
   ].map(line => {
     const master = masters.get(stockKey(line.item_name));
