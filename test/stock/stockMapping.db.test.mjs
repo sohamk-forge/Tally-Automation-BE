@@ -27,6 +27,14 @@ async function withSchema(run) {
     for (const name of TABLES) {
       await trx.raw(`CREATE TABLE ${SCHEMA}.${name} (LIKE app_test.${name} INCLUDING DEFAULTS INCLUDING CONSTRAINTS)`);
     }
+    // The real tables may already have this migration; take it off the copies.
+    for (const [name, columns] of [
+      ["stock_group_summary", ["tally_guid"]],
+      ["vehicle_models", ["tally_item_name", "tally_guid", "previous_tally_name", "mapped_at"]],
+      ["accessories", ["tally_item_name", "tally_guid", "previous_tally_name", "mapped_at"]],
+    ]) {
+      for (const column of columns) await trx.raw(`ALTER TABLE ${SCHEMA}.${name} DROP COLUMN IF EXISTS ${column}`);
+    }
     await trx.raw(`CREATE UNIQUE INDEX vehicle_models_name_uq ON ${SCHEMA}.vehicle_models (company_id, lower(name))`);
     await trx.raw(`CREATE UNIQUE INDEX accessories_name_uq ON ${SCHEMA}.accessories (company_id, lower(name))`);
     await migration.up(trx);
@@ -149,10 +157,12 @@ const branch = async (db, tally_godown) =>
   (await insert(db, "branches", { company_id: COMPANY, name: `__test ${tally_godown}`, code: `T${tally_godown.length}`, tally_godown, is_active: true })).id;
 const vehicle = (item_name, name = item_name, colour = "Red") => ({ item_name, type: "vehicle", name, colour });
 
-test("suggestMapping splits the colour from a Tally item name", () => {
-  assert.deepEqual(service.suggestMapping("CHETAK C35 03 MOON WHITE", []), { name: "CHETAK C35 03", colour: "Moon White" });
-  assert.deepEqual(service.suggestMapping("Helmet", []), { name: "Helmet", colour: "" });
-  assert.deepEqual(service.suggestMapping("JIVO 305 RACING NEPTUNE", ["Racing Neptune"]), { name: "JIVO 305", colour: "Racing Neptune" });
+test("suggestMapping splits off only colours staff have already saved", () => {
+  const moon = "CHETAK C35 03 MOON WHITE";
+  assert.deepEqual(service.suggestMapping(moon, []), { name: moon, colour: "" });
+  assert.deepEqual(service.suggestMapping(moon, ["White", "Moon White"]), { name: "CHETAK C35 03", colour: "Moon White" });
+  assert.deepEqual(service.suggestMapping("CHETAK C35 01 brooklyn black", ["Brooklyn Black"]), { name: "CHETAK C35 01", colour: "Brooklyn Black" });
+  assert.deepEqual(service.suggestMapping("Black Helmet", ["Black"]), { name: "Black Helmet", colour: "" });
 });
 
 test("zero and negative stock are listed, not sellable", async () => {

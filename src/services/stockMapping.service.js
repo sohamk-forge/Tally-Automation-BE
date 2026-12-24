@@ -84,36 +84,19 @@ export async function followTallyRenames(db, companyId) {
   return renamed;
 }
 
-const SHADES = new Set(["moon", "pearl", "matte", "matt", "metallic", "dark", "light"]);
-const COLOURS = new Set(["white", "black", "red", "blue", "grey", "gray", "silver", "green", "yellow", "orange", "brown", "beige", "maroon"]);
 const TYPES = ["vehicle", "accessory", "ignored", "none"];
 
-const titleCase = (text) => text.toLowerCase().replace(/(^|\s)\S/g, (c) => c.toUpperCase());
-
-// A starting guess for the mapping form; staff confirm or correct it.
+// A starting guess for the mapping form. A colour is split off only when staff have
+// already saved it for another item: no colour words are built in.
 export function suggestMapping(itemName, knownColours = []) {
   const words = String(itemName ?? "").trim().split(/\s+/).filter(Boolean);
   const lower = words.map((w) => w.toLowerCase());
-  let start = -1;
-  let end = words.length;
-
   const known = knownColours
-    .map((c) => String(c ?? "").trim().toLowerCase().split(/\s+/))
-    .filter((c) => c[0] && c.length < words.length && lower.slice(-c.length).join(" ") === c.join(" "))
-    .sort((a, b) => b.length - a.length)[0];
-  if (known) {
-    start = words.length - known.length;
-  } else {
-    const at = lower.findLastIndex((w) => COLOURS.has(w));
-    if (at >= 0) {
-      start = at > 0 && SHADES.has(lower[at - 1]) ? at - 1 : at;
-      end = at + 1;
-    }
-  }
-
-  const name = start < 0 ? words : [...words.slice(0, start), ...words.slice(end)];
-  if (start < 0 || !name.length) return { name: words.join(" "), colour: "" };
-  return { name: name.join(" "), colour: titleCase(words.slice(start, end).join(" ")) };
+    .map((colour) => ({ colour: String(colour ?? "").trim(), words: String(colour ?? "").trim().toLowerCase().split(/\s+/) }))
+    .filter((k) => k.colour && k.words.length < words.length && lower.slice(-k.words.length).join(" ") === k.words.join(" "))
+    .sort((a, b) => b.words.length - a.words.length)[0];
+  if (!known) return { name: words.join(" "), colour: "" };
+  return { name: words.slice(0, -known.words.length).join(" "), colour: known.colour };
 }
 
 const failure = (status, message) => Object.assign(new Error(message), { status });
