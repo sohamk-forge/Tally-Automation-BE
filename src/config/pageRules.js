@@ -129,6 +129,11 @@ export const PAGE_RULES = [
   ["/api/v1/monthly-sales-trend", ["dashboard", "sales_dashboard"], ["dashboard"]],
   ["/api/v1/top-sales-ledgers", ["dashboard", "sales_dashboard"], ["dashboard"]],
   ["/api/v1/ledger-pdf", ["ledgers", "banking"], ["ledgers"]],
+
+  // Service camera detections
+["/api/cameras/detections", G, ["sync"]],
+["/api/cameras/status", G, ["sync"]],
+
 ];
 
 const SORTED = [...PAGE_RULES].sort((a, b) => b[0].length - a[0].length);
@@ -151,6 +156,14 @@ export const ruleFor = (path) => {
   if (/^\/api\/bookings\/\d+\/exchange-(approval|revision)\/?$/.test(path)) {
     return [["exchanges"], ["exchanges"]];
   }
+
+  // Camera-based manual service entry confirmation
+if (
+    /^\/api\/cameras\/detections\/\d+\/confirm-entry\/?$/
+        .test(path)
+) {
+    return [G, G];
+}
 
   const hit = SORTED.find(
     ([prefix]) =>

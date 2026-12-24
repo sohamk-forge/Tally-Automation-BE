@@ -257,6 +257,8 @@ import attendanceRoutes from "./api/attendance.routes.js";
 
 import gateEventsRoutes from "./api/gateEvents.routes.js";
 
+import cameraDetectionRoutes from "./api/cameraDetection.routes.js";
+
 import itTeamRoutes from "./api/itTeam.routes.js";
 
 import jobsRoutes from "./api/jobs.routes.js";
@@ -849,6 +851,12 @@ app.use(
     "/api/gate-events",
     ...requireSessionAndCompany(),
     gateEventsRoutes
+);
+
+app.use(
+    "/api/cameras",
+    ...requireSessionAndCompany(),
+    cameraDetectionRoutes
 );
 
 app.use(
