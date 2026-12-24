@@ -51,3 +51,8 @@ test("Banking and Challans changes need those pages' edit rights", () => {
   assert.ok(write("/api/push-bank").includes("banking"));
   assert.ok(write("/api/v1/challan").includes("challans"));
 });
+
+test("vehicle stock mapping is changed only with Sync access", () => {
+  assert.deepEqual(write("/api/vehicle-stock/mapping"), ["sync"]);
+  assert.ok(read("/api/vehicle-stock/sellable").includes("customer_onboarding"));
+});

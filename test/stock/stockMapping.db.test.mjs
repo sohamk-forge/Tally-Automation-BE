@@ -10,6 +10,9 @@ import knexConfig from "../../knexfile.js";
 const SCHEMA = "stockmap_test";
 process.env.DB_SCHEMA = SCHEMA; // read by config/db.js on import
 const migration = await import("../../migrations_v2/20261224000000_add_stock_mapping.js");
+const service = await import("../../src/services/stockMapping.service.js");
+const { getStockGroupSummaryXML } = await import("../../src/services/xmlBuilder.js");
+const { branchGodownsFor } = await import("../../src/services/memberPages.service.js");
 
 const knex = knexLib(knexConfig.development);
 after(() => knex.destroy());
@@ -61,8 +64,6 @@ test("migration can be rolled back", async () => {
   });
 });
 
-const service = await import("../../src/services/stockMapping.service.js");
-const { getStockGroupSummaryXML } = await import("../../src/services/xmlBuilder.js");
 
 const master = (db, item_name, extra = {}) =>
   insert(db, "stock_group_summary", { company_id: COMPANY, company_name: "__test", item_name, group_name: "__test_group", ...extra });
@@ -139,5 +140,136 @@ test("a rename onto a name another record holds does not break the sync", async 
     await master(db, "__test_two", { tally_guid: "g1" });
     assert.equal(await service.followTallyRenames(db, COMPANY), 0);
     assert.equal((await read(db, "vehicle_models", first.id)).tally_item_name, "__test_one");
+  });
+});
+
+const stock = (db, item_name, closing_qty, godown_name = "__test_godown") =>
+  insert(db, "stock_godown_balance", { company_id: COMPANY, company_name: "__test", godown_name, item_name, closing_qty, closing_rate: 0, closing_value: 0, is_group: false });
+const branch = async (db, tally_godown) =>
+  (await insert(db, "branches", { company_id: COMPANY, name: `__test ${tally_godown}`, code: `T${tally_godown.length}`, tally_godown, is_active: true })).id;
+const vehicle = (item_name, name = item_name, colour = "Red") => ({ item_name, type: "vehicle", name, colour });
+
+test("suggestMapping splits the colour from a Tally item name", () => {
+  assert.deepEqual(service.suggestMapping("CHETAK C35 03 MOON WHITE", []), { name: "CHETAK C35 03", colour: "Moon White" });
+  assert.deepEqual(service.suggestMapping("Helmet", []), { name: "Helmet", colour: "" });
+  assert.deepEqual(service.suggestMapping("JIVO 305 RACING NEPTUNE", ["Racing Neptune"]), { name: "JIVO 305", colour: "Racing Neptune" });
+});
+
+test("zero and negative stock are listed, not sellable", async () => {
+  await withSchema(async (db) => {
+    const id = await branch(db, "__test_godown");
+    const ids = {};
+    for (const [item, qty] of [["__test_zero", 0], ["__test_minus", -435], ["__test_two", 2]]) {
+      await master(db, item);
+      await stock(db, item, qty);
+      await service.saveMapping(db, COMPANY, vehicle(item));
+    }
+    const items = await service.listStockItems(db, COMPANY, ["__test_godown"]);
+    assert.equal(items.length, 3);
+    for (const item of items) ids[item.item_name] = item.mapping.record_id;
+    assert.deepEqual(await service.sellableIds(db, COMPANY, id), { godown: "__test_godown", model_ids: [ids.__test_two], accessory_ids: [] });
+  });
+});
+
+test("spacing differences make one row, and a mapped item Tally dropped is flagged", async () => {
+  await withSchema(async (db) => {
+    await master(db, "__test_X RED");
+    await stock(db, "__test_X  RED", 1);
+    await mapped(db, "__test_gone");
+    const items = await service.listStockItems(db, COMPANY, ["__test_godown"]);
+    assert.deepEqual(items.map((i) => [i.item_name.replace(/\s+/g, " "), i.quantity, i.deleted]), [["__test_gone", 0, true], ["__test_X RED", 1, false]]);
+  });
+});
+
+test("branch without godown sells nothing", async () => {
+  await withSchema(async (db) => {
+    const id = await branch(db, "");
+    assert.deepEqual(await service.sellableIds(db, COMPANY, id), { godown: "", model_ids: [], accessory_ids: [] });
+  });
+});
+
+test("mapping adopts a hand-typed record, and a new colour moves its prices", async () => {
+  await withSchema(async (db) => {
+    await master(db, "__test_item", { tally_guid: "g7" });
+    const old = await insert(db, "vehicle_models", { company_id: COMPANY, name: "Chetak", color: "White" });
+    await insert(db, "vehicle_prices", { company_id: COMPANY, model_id: old.id, colour: "White", ex_showroom: 100, effective_from: "2026-01-01" });
+    await service.saveMapping(db, COMPANY, vehicle("__test_item", "chetak", "white"));
+    let row = await read(db, "vehicle_models", old.id);
+    assert.deepEqual([row.tally_item_name, row.tally_guid], ["__test_item", "g7"]);
+
+    await service.saveMapping(db, COMPANY, vehicle("__test_item", "Chetak", "Moon White"));
+    const prices = await db.query(`SELECT colour FROM ${SCHEMA}.vehicle_prices WHERE model_id = $1`, [old.id]);
+    assert.deepEqual(prices.rows.map((p) => p.colour), ["Moon White"]);
+  });
+});
+
+test("changing the type leaves one link", async () => {
+  await withSchema(async (db) => {
+    await master(db, "__test_item");
+    await stock(db, "__test_item", 1);
+    const only = async () => (await service.listStockItems(db, COMPANY, ["__test_godown"]))[0].mapping;
+    await service.saveMapping(db, COMPANY, vehicle("__test_item"));
+    await service.saveMapping(db, COMPANY, { item_name: "__test_item", type: "accessory", name: "Guard", rate: 700, brand_type: "other" });
+    let mapping = await only();
+    assert.deepEqual([mapping.type, mapping.name, mapping.rate, mapping.brand_type], ["accessory", "Guard", 700, "other"]);
+    await service.saveMapping(db, COMPANY, { item_name: "__test_item", type: "ignored" });
+    assert.equal((await only()).type, "ignored");
+    await service.saveMapping(db, COMPANY, { item_name: "__test_item", type: "none" });
+    assert.equal(await only(), null);
+  });
+});
+
+test("duplicate name and colour is refused", async () => {
+  await withSchema(async (db) => {
+    await master(db, "__test_1");
+    await master(db, "__test_2");
+    await service.saveMapping(db, COMPANY, vehicle("__test_1", "Same", "Red"));
+    await db.query("SAVEPOINT dup");
+    await assert.rejects(service.saveMapping(db, COMPANY, vehicle("__test_2", "same", "red")), { status: 409 });
+    await db.query("ROLLBACK TO SAVEPOINT dup");
+  });
+});
+
+test("bad input is refused before anything is written", async () => {
+  await withSchema(async (db) => {
+    await master(db, "__test_1");
+    for (const [input, status] of [
+      [{ item_name: "__test_1", type: "vehicle", name: "A", colour: " " }, 400],
+      [{ item_name: "__test_1", type: "accessory", name: "A", rate: -1 }, 400],
+      [{ item_name: "__test_1", type: "tractor" }, 400],
+      [vehicle("__test_missing"), 404],
+    ]) {
+      await assert.rejects(service.saveMapping(db, COMPANY, input), { status });
+    }
+  });
+});
+
+test("group remembers the type", async () => {
+  await withSchema(async (db) => {
+    await master(db, "__test_1");
+    await master(db, "__test_2");
+    await stock(db, "__test_2", 1);
+    await service.saveMapping(db, COMPANY, { item_name: "__test_1", type: "accessory", name: "A", rate: 1 });
+    const items = await service.listStockItems(db, COMPANY, ["__test_godown"]);
+    assert.equal(items.find((i) => i.item_name === "__test_2").suggestion.type, "accessory");
+  });
+});
+
+test("acknowledging a rename clears the old name", async () => {
+  await withSchema(async (db) => {
+    const { id } = await mapped(db, "__test_new", { previous_tally_name: "__test_old" });
+    await service.acknowledgeRename(db, COMPANY, "__test_new");
+    assert.equal((await read(db, "vehicle_models", id)).previous_tally_name, null);
+  });
+});
+
+test("a person sees their own branches' godowns, or all when their role names none", async () => {
+  await withSchema(async (db) => {
+    const first = await branch(db, "__test_g1");
+    await branch(db, "__test_god2");
+    await branch(db, "");
+    assert.deepEqual(await branchGodownsFor(COMPANY, 5, db), ["__test_g1", "__test_god2"]);
+    await insert(db, "member_roles", { company_id: COMPANY, user_id: 5, role_id: 1, branch_id: first });
+    assert.deepEqual(await branchGodownsFor(COMPANY, 5, db), ["__test_g1"]);
   });
 });

@@ -76,6 +76,24 @@ export const godownForUser = async (companyId, userId) => {
   }
 };
 
+// The Tally godowns this person looks after: their branches', or every active branch's
+// when their role names none.
+export const branchGodownsFor = async (companyId, userId, db = pool) => {
+  const { rows } = await db.query(
+    `WITH mine AS (
+       SELECT DISTINCT branch_id FROM ${S}.member_roles
+        WHERE company_id = $1 AND user_id = $2 AND revoked_at IS NULL AND branch_id IS NOT NULL
+     )
+     SELECT DISTINCT TRIM(b.tally_godown) AS name
+       FROM ${S}.branches b
+      WHERE b.company_id = $1 AND b.is_active AND COALESCE(TRIM(b.tally_godown), '') <> ''
+        AND (NOT EXISTS (SELECT 1 FROM mine) OR b.id IN (SELECT branch_id FROM mine))
+      ORDER BY 1`,
+    [companyId, userId]
+  );
+  return rows.map((row) => row.name);
+};
+
 // The branch of one record in a branch-tagged table.
 // Returns undefined when no such record exists in the company, null when it has no branch.
 export const rowBranch = async (table, id, companyId) => {
