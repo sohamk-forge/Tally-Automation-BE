@@ -6,6 +6,12 @@
  * the id sent on to the OCR service is that checked one, never one from the request body or path.
  * The OCR service's own port must stay closed to the network, or this check can be skipped.
  */
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import multer from "multer";
 import { Readable } from "node:stream";
@@ -78,5 +84,65 @@ export const createOcrRouter = ({ canUse = assertCompanyAccess } = {}) => {
   route("patch", "/invoices/:id/mark-pushed", (req, res) => forward(res, `/invoices/${req.params.id}/mark-pushed`, { userId: req.ocrCompany }, { method: "PATCH" }));
   route("get", "/extract/progress/:id", (req, res) => forward(res, `/extract/progress/${req.params.id}`, { userId: req.ocrCompany }));
 
+  let extracting = false;
+
+router.post("/extract", (req, res) => upload(req, res, async (err) => {
+  if (err) return fail(res, err.code === "LIMIT_FILE_SIZE" ? 413 : 400, "Could not read PDF");
+  if (!req.file) return fail(res, 400, "No PDF uploaded");
+  if (!req.file.buffer.subarray(0, 1024).includes(Buffer.from("%PDF-")))
+    return fail(res, 415, "Invalid PDF");
+
+  if (extracting) return fail(res, 429, "Extraction is busy");
+
+  const host = process.env.INVOICE_OLLAMA_HOST || process.env.OLLAMA_HOST;
+  if (!host) return fail(res, 503, "Ollama host not configured");
+
+  extracting = true;
+  let folder;
+
+  try {
+    folder = await mkdtemp(join(tmpdir(), "invoice-"));
+
+    const pdf = join(folder, "invoice.pdf");
+    await writeFile(pdf, req.file.buffer);
+
+    const script = fileURLToPath(
+      new URL("../python/universal_invoice_extract.py", import.meta.url)
+    );
+
+    let code = 0;
+
+    try {
+      await promisify(execFile)(
+        process.env.INVOICE_PYTHON_BIN ||
+          (process.platform === "win32" ? "python" : "python3"),
+        [script, pdf, "--host", host, "--model", "gemma4:12b", "-o", folder],
+        { timeout: 300000, killSignal: "SIGKILL", shell: false }
+      );
+    } catch (error) {
+      if (error.killed) return fail(res, 504, "Extraction timed out");
+      code = error.code;
+    }
+
+    if (code !== 0 && code !== 2)
+      return fail(res, 502, "Invoice extraction failed");
+
+    const review = code === 2;
+    const data = JSON.parse(await readFile(join(folder, review ? "invoice.needs_review.json" : "invoice.json"),"utf8"));
+
+    const problems = review
+      ? (await readFile(join(folder, "invoice.problems.txt"), "utf8"))
+          .split(/\r?\n/).filter(Boolean)
+      : [];
+
+    return res.status(review ? 422 : 200).json({
+      status: review ? "needs_review" : "success",data,problems});
+  } catch {
+    return fail(res, 500, "Unable to process invoice");
+  } finally {
+    if (folder) await rm(folder, { recursive: true, force: true }).catch(() => {});
+    extracting = false;
+  }
+}));
   return router;
 };
