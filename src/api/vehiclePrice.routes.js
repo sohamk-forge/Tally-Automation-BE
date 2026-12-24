@@ -3,7 +3,7 @@ import pool from "../db/index.js";
 import { resolveUserId } from "../utils/resolveUserId.js";
 import {
     assertCompanyAccess,
-    assertCompanyAdmin
+    assertBranchManager
 } from "../middleware/companyAccess.middleware.js";
 
 const router = express.Router();
@@ -37,11 +37,6 @@ router.post("/", async (req, res) => {
                 success: false,
                 message: "Valid company_id is required"
             });
-        }
-
-        // Only the company admin may set prices. Checked before anything else is read or written.
-        if (!(await assertCompanyAdmin(req, res, company_id))) {
-            return;
         }
 
         // 2. Validate model ID
@@ -84,6 +79,12 @@ router.post("/", async (req, res) => {
                 success: false,
                 message: "Invalid branch_id"
             });
+        }
+
+        // Only a branch manager may set prices, and only for their branch (company-wide for "all branches").
+        // Checked before anything is read or written.
+        if (!(await assertBranchManager(req, res, company_id, normalizedBranchId))) {
+            return;
         }
 
         // 5. Validate ex-showroom price

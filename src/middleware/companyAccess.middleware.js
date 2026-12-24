@@ -1,7 +1,6 @@
 import pool from "../db/index.js";
 import { DB_SCHEMA } from "../config/db.js";
 import { resolveUserId } from "../utils/resolveUserId.js";
-import { getCompanyMemberRole } from "../utils/companyMembers.js";
 
 /**
  * Company-level tenant guard.
@@ -245,17 +244,50 @@ export async function assertCompanyAccess(req, res, companyId) {
 }
 
 /**
- * Admin-only check for actions that only a company's admin may take (for example
- * setting vehicle prices). Passing assertCompanyAccess is not enough: Accountant,
- * Staff and IT-configured roles can all open the company. Sends the error
- * response and returns false unless the caller is the company's admin.
+ * Branch-manager check, for actions only a branch manager may take (setting vehicle prices).
+ * Opening the company is not enough: Accountant, Staff and other roles can all open it.
+ *
+ * The caller must hold an active "manager" role (the same role key the booking, exchange and
+ * staff routes use) that covers the branch: granted for that branch, or company-wide. A change for
+ * all branches (branchId null) needs the company-wide grant. IT-team members never qualify.
+ * Sends the error response and returns false when denied.
  */
-export async function assertCompanyAdmin(req, res, companyId) {
+export async function assertBranchManager(req, res, companyId, branchId = null) {
   if (!(await assertCompanyAccess(req, res, companyId))) return false;
   const userId = await resolveUserId(req);
-  const role = userId ? await getCompanyMemberRole(userId, Number(companyId)) : null;
-  if (role !== "admin") {
-    deny(res, 403, "Only the company admin can do this");
+
+  let allowed = false;
+  if (userId) {
+    const { rows } = await pool.query(
+      `
+      SELECT 1
+      FROM ${DB_SCHEMA}.member_roles mr
+      JOIN ${DB_SCHEMA}.roles r
+        ON r.id = mr.role_id AND r.company_id = mr.company_id
+      JOIN ${DB_SCHEMA}.company_members cm
+        ON cm.company_id = mr.company_id AND cm.user_id = mr.user_id
+      WHERE mr.user_id = $1
+        AND mr.company_id = $2
+        AND mr.revoked_at IS NULL
+        AND r.is_active = true
+        AND r.key = 'manager'
+        AND cm.is_it_team = false
+        AND (mr.branch_id IS NULL OR ($3::int IS NOT NULL AND mr.branch_id = $3::int))
+      LIMIT 1
+      `,
+      [userId, Number(companyId), branchId]
+    );
+    allowed = rows.length > 0;
+  }
+
+  if (!allowed) {
+    deny(
+      res,
+      403,
+      branchId === null
+        ? "Only a branch manager with access to all branches can set prices for all branches"
+        : "Only the branch manager of this branch can set its prices"
+    );
     return false;
   }
   return true;
