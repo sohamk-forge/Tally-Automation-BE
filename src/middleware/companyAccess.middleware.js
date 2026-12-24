@@ -244,6 +244,56 @@ export async function assertCompanyAccess(req, res, companyId) {
 }
 
 /**
+ * Branch-manager check, for actions only a branch manager may take (setting vehicle prices).
+ * Opening the company is not enough: Accountant, Staff and other roles can all open it.
+ *
+ * The caller must hold an active "manager" role (the same role key the booking, exchange and
+ * staff routes use) that covers the branch: granted for that branch, or company-wide. A change for
+ * all branches (branchId null) needs the company-wide grant. IT-team members never qualify.
+ * Sends the error response and returns false when denied.
+ */
+export async function assertBranchManager(req, res, companyId, branchId = null) {
+  if (!(await assertCompanyAccess(req, res, companyId))) return false;
+  const userId = await resolveUserId(req);
+
+  let allowed = false;
+  if (userId) {
+    const { rows } = await pool.query(
+      `
+      SELECT 1
+      FROM ${DB_SCHEMA}.member_roles mr
+      JOIN ${DB_SCHEMA}.roles r
+        ON r.id = mr.role_id AND r.company_id = mr.company_id
+      JOIN ${DB_SCHEMA}.company_members cm
+        ON cm.company_id = mr.company_id AND cm.user_id = mr.user_id
+      WHERE mr.user_id = $1
+        AND mr.company_id = $2
+        AND mr.revoked_at IS NULL
+        AND r.is_active = true
+        AND r.key = 'manager'
+        AND cm.is_it_team = false
+        AND (mr.branch_id IS NULL OR ($3::int IS NOT NULL AND mr.branch_id = $3::int))
+      LIMIT 1
+      `,
+      [userId, Number(companyId), branchId]
+    );
+    allowed = rows.length > 0;
+  }
+
+  if (!allowed) {
+    deny(
+      res,
+      403,
+      branchId === null
+        ? "Only a branch manager with access to all branches can set prices for all branches"
+        : "Only the branch manager of this branch can set its prices"
+    );
+    return false;
+  }
+  return true;
+}
+
+/**
  * Full guard check (ownership + id/name consistency) for bodies the
  * app-level guard couldn't see, e.g. multipart uploads. Sends the error
  * response and returns false when denied.

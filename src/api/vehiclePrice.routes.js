@@ -2,7 +2,8 @@ import express from "express";
 import pool from "../db/index.js";
 import { resolveUserId } from "../utils/resolveUserId.js";
 import {
-    assertCompanyAccess
+    assertCompanyAccess,
+    assertBranchManager
 } from "../middleware/companyAccess.middleware.js";
 
 const router = express.Router();
@@ -78,6 +79,12 @@ router.post("/", async (req, res) => {
                 success: false,
                 message: "Invalid branch_id"
             });
+        }
+
+        // Only a branch manager may set prices, and only for their branch (company-wide for "all branches").
+        // Checked before anything is read or written.
+        if (!(await assertBranchManager(req, res, company_id, normalizedBranchId))) {
+            return;
         }
 
         // 5. Validate ex-showroom price
@@ -225,11 +232,6 @@ router.post("/", async (req, res) => {
               message: "Unauthenticated user"
             });
         }
-
-// Check company access
-if (!(await assertCompanyAccess(req, res, company_id))) {
-    return;
-}
 
         // 13. Insert a NEW price record on every save
         const result = await pool.query(
