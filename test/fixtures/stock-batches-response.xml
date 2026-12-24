@@ -1,0 +1,33 @@
+<ENVELOPE>
+ <HEADER>
+  <VERSION>1</VERSION>
+  <STATUS>1</STATUS>
+ </HEADER>
+ <BODY>
+  <DATA>
+   <COLLECTION>
+    <BATCH NAME="122" RESERVEDNAME="">
+     <NAME TYPE="String">122</NAME>
+     <PARENT TYPE="String">Iphone 16 Pro</PARENT>
+     <GODOWNNAME TYPE="String">Main Location</GODOWNNAME>
+     <BATCHNAME TYPE="String">122</BATCHNAME>
+     <CLOSINGBALANCE TYPE="Quantity"> 1 nos</CLOSINGBALANCE>
+    </BATCH>
+    <BATCH NAME="1223" RESERVEDNAME="">
+     <NAME TYPE="String">1223</NAME>
+     <PARENT TYPE="String">Iphone 16 Pro</PARENT>
+     <GODOWNNAME TYPE="String">Main Location</GODOWNNAME>
+     <BATCHNAME TYPE="String">1223</BATCHNAME>
+     <CLOSINGBALANCE TYPE="Quantity"> 1 nos</CLOSINGBALANCE>
+    </BATCH>
+    <BATCH NAME="11" RESERVEDNAME="">
+     <NAME TYPE="String">11</NAME>
+     <PARENT TYPE="String">Iphone 16 Pro</PARENT>
+     <GODOWNNAME TYPE="String">Main Location</GODOWNNAME>
+     <BATCHNAME TYPE="String">11</BATCHNAME>
+     <CLOSINGBALANCE TYPE="Quantity"> 1 nos</CLOSINGBALANCE>
+    </BATCH>
+   </COLLECTION>
+  </DATA>
+ </BODY>
+</ENVELOPE>

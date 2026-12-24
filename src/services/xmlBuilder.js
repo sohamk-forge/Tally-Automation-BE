@@ -1136,6 +1136,60 @@ export const getStockGroupSummaryXML = (company) => {
 </ENVELOPE>`;
 };
 
+// Tally's own "Godown Summary" report, exploded to every level: each godown
+// row (DSPACCNAME) is followed by its stock groups, each group by its items,
+// all with closing qty, rate and value (DSPSTKINFO) as the Tally screen shows.
+// The output is flat, so the caller tells groups from items by name.
+// (A "StockItem : Godown" collection came back empty from Tally.)
+export const getGodownStockXML = (company, fromDate, toDate) => `
+<ENVELOPE>
+<HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Data</TYPE><ID>Godown Summary</ID></HEADER>
+<BODY><DESC>
+<STATICVARIABLES>
+<SVCURRENTCOMPANY>${escapeXml(company)}</SVCURRENTCOMPANY>
+<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+${fromDate ? `<SVFROMDATE>${escapeXml(fromDate)}</SVFROMDATE>` : ""}
+${toDate ? `<SVTODATE>${escapeXml(toDate)}</SVTODATE>` : ""}
+<EXPLODEFLAG>Yes</EXPLODEFLAG>
+<EXPLODEALLLEVELS>Yes</EXPLODEALLLEVELS>
+</STATICVARIABLES>
+</DESC></BODY>
+</ENVELOPE>`;
+
+// Batch-wise closing stock of one stock item (Tally's Batch objects are
+// children of their item; an unscoped Batch collection comes back empty).
+export const getStockBatchesXML = (company, itemName) => {
+  return `
+<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>StockBatchSummary</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVCURRENTCOMPANY>${escapeXml(company)}</SVCURRENTCOMPANY>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="StockBatchSummary" ISINITIALIZE="Yes">
+            <TYPE>Batch</TYPE>
+            <CHILDOF>"${escapeXml(itemName)}"</CHILDOF>
+            <NATIVEMETHOD>Parent</NATIVEMETHOD>
+            <NATIVEMETHOD>GodownName</NATIVEMETHOD>
+            <NATIVEMETHOD>BatchName</NATIVEMETHOD>
+            <NATIVEMETHOD>ClosingBalance</NATIVEMETHOD>
+          </COLLECTION>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>`;
+};
+
 // Stock-GROUP-level GST — a business can set GST at the group level instead
 // of per item; items with no GST override of their own fall back to this.
 // Same validated formula pattern as getStockGroupSummaryXML above, just

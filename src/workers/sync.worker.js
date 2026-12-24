@@ -350,8 +350,11 @@ const worker = new Worker(
       { label: "BANK ACCOUNTS", path: "/api/sync/group-summary-bank" },
       { label: "STOCK GROUP GST DETAILS", path: "/api/sync/stock-group-gst-sync" },
       { label: "STOCK GROUP SUMMARY", path: "/api/sync/stock-group-summary-sync" },
+      // One Tally request per batch-enabled item, so `calls` is only a generous ceiling for the timeout.
+      { label: "STOCK BATCHES", path: "/api/sync/stock-batches-sync", calls: 30 },
       { label: "UNITS", path: "/api/sync/units-sync" },
       { label: "GODOWNS", path: "/api/sync/godown-sync" },
+      { label: "GODOWN STOCK", path: "/api/sync/godown-stock-sync", calls: 10 },
       { label: "PURCHASE/SALES LEDGERS", path: "/api/sync/purchase-sales-ledgers-sync" },
       { label: "PAYABLE/DEBTORS", path: "/api/sync/payable-debtors", calls: 6 },
       { label: "PARENT GROUPS", path: "/api/sync/parent-groups" },

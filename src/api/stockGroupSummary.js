@@ -1,7 +1,8 @@
 import express from "express";
 import pool from "../db/index.js";
 import { DB_SCHEMA } from "../config/db.js";
-import { resolveOwnedCompanyByName } from "../middleware/companyAccess.middleware.js";
+import { resolveOwnedCompanyByName, assertCompanyRefs } from "../middleware/companyAccess.middleware.js";
+import { listStockBatches } from "../services/stockBatches.js";
 
 const router = express.Router();
 
@@ -214,6 +215,21 @@ router.get("/stock/group-summary", async (req, res) => {
   } catch (err) {
     console.log("STOCK GROUP SUMMARY API ERROR:", err.message);
     return res.status(500).json({ status: "error", message: err.message });
+  }
+});
+
+/* GET /api/stock/batches?company_id=1 — batch-wise stock from the last sync. */
+router.get("/stock/batches", async (req, res) => {
+  try {
+    const companyId = Number(req.query.company_id);
+    if (!Number.isInteger(companyId) || companyId <= 0) {
+      return res.status(400).json({ status: "error", message: "company_id is required" });
+    }
+    if (!(await assertCompanyRefs(req, res, { ids: [companyId] }))) return;
+    return res.status(200).json({ status: "success", data: await listStockBatches(pool, companyId) });
+  } catch (err) {
+    console.log("GET STOCK BATCHES ERROR:", err.message);
+    return res.status(500).json({ status: "error", message: "Couldn't load batch stock" });
   }
 });
 
