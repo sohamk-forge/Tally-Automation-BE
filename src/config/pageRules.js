@@ -53,6 +53,7 @@ export const PAGE_RULES = [
   ["/api/accessories", ["customer_onboarding", "sales_dashboard", "delivery_tracker"], ["sync"]],
   ["/api/vehicle-models", ["customer_onboarding", "sales_dashboard", "delivery_tracker"], ["sync"]],
   ["/api/vehicle-prices", ["customer_onboarding", "sales_dashboard", "delivery_tracker"], G], // saving a price is checked in the route: branch manager only
+  ["/api/vehicle-stock", ["customer_onboarding", "sales_dashboard", "delivery_tracker"], ["sync"]],
   ["/api/finance-schemes", ["customer_onboarding", "sales_dashboard", "delivery_tracker"], ["sync"]],
   ["/api/customers", ["customer_onboarding", "delivery_tracker", "sales_dashboard"], ["customer_onboarding"]],
   ["/api/bookings", ["customer_onboarding", "delivery_tracker", "sales_dashboard"], ["customer_onboarding", "delivery_tracker"]],
