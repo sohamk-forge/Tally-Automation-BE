@@ -214,12 +214,14 @@ class VoucherGenerator:
             "VOUCHERTYPENAME"
         ).text = voucher_type
 
-        ET.SubElement(
-            voucher,
-            "VOUCHERNUMBER"
-        ).text = str(
-            self.data["voucher_number"]
-        )
+        # A blank VOUCHERNUMBER tag overrides Tally's own numbering with an
+        # empty number, so send it only when there is one.
+        voucher_number = str(self.data.get("voucher_number") or "").strip()
+        if voucher_number:
+            ET.SubElement(
+                voucher,
+                "VOUCHERNUMBER"
+            ).text = voucher_number
 
         ET.SubElement(
             voucher,

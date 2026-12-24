@@ -3,12 +3,13 @@
 
   Tally's import reply can claim success without anything being created, so a
   row is only SUCCESS once the voucher is read back by the LASTVCHID Tally
-  returned and its voucher number is in hand. The number is saved on every
-  row of the voucher (clubbed / split parts share one). If it can't be
-  confirmed the rows go to FAILED, where the user can re-push them.
+  returned. Its voucher number is saved on every row of the voucher (clubbed /
+  split parts share one). The number can be blank: "Manual" voucher types
+  don't number an imported voucher, and it is in Tally all the same. If the
+  voucher can't be read back the rows go to FAILED, where the user can
+  re-push them.
 
-  Not retried in a loop: one read-back, one retry on a transient error, then
-  FAILED.
+  Not retried in a loop: a few spaced read-backs, then FAILED.
 */
 import pool from "../db/index.js";
 import { DB_SCHEMA } from "../config/db.js";
@@ -84,7 +85,7 @@ export async function confirmBankVoucherInTally(ids) {
   let lastError = null;
   // Tally can lag a moment before a just-imported voucher is readable, so a
   // few spaced attempts; still bounded, never a loop.
-  for (let attempt = 0; attempt < 3 && !number; attempt++) {
+  for (let attempt = 0; attempt < 3 && !tallyVoucher; attempt++) {
     if (attempt) await new Promise((r) => setTimeout(r, 3000));
     try {
       const read = await readVoucherNumber(leader, masterId);
@@ -95,13 +96,13 @@ export async function confirmBankVoucherInTally(ids) {
     }
   }
 
-  if (!number) {
+  if (!tallyVoucher) {
     await settle(ids, "FAILED", {
       message:
-        `Could not confirm the voucher in Tally (no voucher number found${lastError ? `: ${lastError}` : ""}). ` +
+        `Could not confirm the voucher in Tally (voucher not found${lastError ? `: ${lastError}` : ""}). ` +
         "Check Tally, then re-push."
     });
-    return { status: "failed", reason: "no_voucher_number" };
+    return { status: "failed", reason: "voucher_not_found" };
   }
 
   await settle(ids, "SUCCESS", { voucherNumber: number });
