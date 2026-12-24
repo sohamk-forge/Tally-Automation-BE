@@ -78,8 +78,10 @@ export function buildVehicleSalesPreview(booking, context) {
     { kind: "vehicle", item_name: booking.tally_item_name || booking.vehicle_model, quantity: 1, booking_amount: toAmount(bikePrice), allocated_batch_no: booking.batch_no },
     ...accessoryLines
   ].map(line => {
-    const master = masters.get(stockKey(line.item_name));
-    if (!master) issues.push("Stock item not synced: " + line.item_name);
+    const unmappedColour = line.kind === "vehicle" && booking.model_mapped && !booking.tally_item_name;
+    const master = unmappedColour ? undefined : masters.get(stockKey(line.item_name));
+    if (unmappedColour) issues.push("No Tally item is mapped for " + line.item_name + " in " + booking.colour);
+    else if (!master) issues.push("Stock item not synced: " + line.item_name);
     else if (master.batchwise_enabled == null) issues.push("Batch setting unknown: " + line.item_name);
     if (line.kind === "vehicle" && master?.batchwise_enabled === true && !line.allocated_batch_no) {
       issues.push("Allocated vehicle batch number is missing");

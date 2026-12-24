@@ -7,6 +7,7 @@ import { assertCompanyAccess } from "../middleware/companyAccess.middleware.js";
 import {
   CHARGE_TYPES, buildVehicleSalesPreview, isSalesPreviewEligible, stockKey, validateChargeMappings
 } from "../services/vehicleSalesPreview.service.js";
+import { vehicleTallyItem } from "../services/stockMapping.service.js";
 
 const router = express.Router();
 const DB_SCHEMA = "app_test";
@@ -113,7 +114,7 @@ router.put("/charge-mappings", async (req, res) => {
 
 async function loadBooking(db, companyId, bookingId, lock = false) {
   const { rows } = await db.query(`
-    SELECT b.*, c.name AS customer_name, vm.name AS vehicle_model, vm.tally_item_name, br.tally_godown,
+    SELECT b.*, c.name AS customer_name, vm.name AS vehicle_model, br.tally_godown,
       co.name AS company_name
     FROM ${DB_SCHEMA}.bookings b
     JOIN ${DB_SCHEMA}.customers c ON c.id = b.customer_id AND c.company_id = b.company_id
@@ -158,7 +159,8 @@ async function loadPreview(db, companyId, booking) {
     const chargeMappings = new Map(chargeResult.rows.map(row => [row.charge_type, row]));
     const accessories = await withTallyNames(db, companyId,
       typeof booking.accessories === "string" ? JSON.parse(booking.accessories) : booking.accessories);
-    const names = [booking.tally_item_name || booking.vehicle_model,
+    const vehicle = await vehicleTallyItem(db, companyId, booking.model_id, booking.colour);
+    const names = [vehicle?.tally_item_name || booking.vehicle_model,
       ...(Array.isArray(accessories) ? accessories.map(item => item.tally_item_name || item.name) : [])];
     const stockResult = await db.query(`
       SELECT DISTINCT ON (regexp_replace(lower(trim(item_name)), '\\s+', ' ', 'g'))
@@ -171,7 +173,7 @@ async function loadPreview(db, companyId, booking) {
     const ledgers = await findLedgers(db, companyId, [
       booking.customer_name, mapping?.sales_ledger, ...chargeResult.rows.map(row => row.ledger_name)
     ]);
-    const data = buildVehicleSalesPreview({ ...booking, accessories }, {
+    const data = buildVehicleSalesPreview({ ...booking, ...vehicle, accessories }, {
       mapping, chargeMappings, ledgers, godownExists: godownResult.rows.length > 0,
       masters: new Map(stockResult.rows.map(row => [stockKey(row.item_name), row]))
     });

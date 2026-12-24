@@ -11,30 +11,63 @@ export function parseGuid(raw) {
   return String(value ?? "").trim() || null;
 }
 
+// Moves records to the new name of the item carrying their GUID. Done in one
+// pass over the whole list, so two items swapping names both follow.
+async function moveRenamed(db, table, companyId) {
+  const { rows } = await db.query(`
+    SELECT DISTINCT ON (t.id) t.id, t.tally_item_name AS current, t.previous_tally_name AS previous, s.item_name AS target
+      FROM ${S}.${table} t
+      JOIN ${S}.stock_group_summary s
+        ON s.company_id = t.company_id AND s.tally_guid = t.tally_guid AND s.deleted_at IS NULL
+     WHERE t.company_id = $1 AND t.tally_item_name IS NOT NULL
+       AND ${key("s.item_name")} <> ${key("t.tally_item_name")}
+       AND NOT EXISTS (SELECT 1 FROM ${S}.stock_group_summary o
+            WHERE o.company_id = t.company_id AND o.deleted_at IS NULL
+              AND o.tally_guid = t.tally_guid AND ${key("o.item_name")} = ${key("t.tally_item_name")})
+     ORDER BY t.id, s.id DESC
+  `, [companyId]);
+  if (!rows.length) return 0;
+
+  const held = (await db.query(
+    `SELECT id, tally_item_name FROM ${S}.${table} WHERE company_id = $1 AND tally_item_name IS NOT NULL`, [companyId]
+  )).rows;
+  // A record may not move onto a name another record keeps.
+  let moving = rows;
+  for (let before = -1; before !== moving.length;) {
+    before = moving.length;
+    const ids = new Set(moving.map((m) => m.id));
+    const taken = new Set(held.filter((h) => !ids.has(h.id)).map((h) => jsKey(h.tally_item_name)));
+    moving = moving.filter((m) => {
+      const target = jsKey(m.target);
+      if (taken.has(target)) return false;
+      taken.add(target);
+      return true;
+    });
+  }
+
+  // Park them first: the unique index is checked row by row.
+  for (const m of moving) {
+    await db.query(`UPDATE ${S}.${table} SET tally_item_name = $2 WHERE id = $1`, [m.id, `__moving__${m.id}`]);
+  }
+  for (const m of moving) {
+    const original = m.previous ?? m.current;
+    await db.query(
+      `UPDATE ${S}.${table} SET tally_item_name = $2, previous_tally_name = $3 WHERE id = $1`,
+      [m.id, m.target, jsKey(original) === jsKey(m.target) ? null : original]
+    );
+  }
+  return moving.length;
+}
+
 // Run after a stock item sync. A renamed item keeps its GUID in Tally, so the
 // record moves to the new name; without a GUID nothing is guessed.
 export async function followTallyRenames(db, companyId) {
   let renamed = 0;
   for (const table of TABLES) {
-    const moved = await db.query(`
-      UPDATE ${S}.${table} t
-         SET previous_tally_name = CASE
-               WHEN ${key("COALESCE(t.previous_tally_name, t.tally_item_name)")} = ${key("s.item_name")} THEN NULL
-               ELSE COALESCE(t.previous_tally_name, t.tally_item_name) END,
-             tally_item_name = s.item_name
-        FROM ${S}.stock_group_summary s
-       WHERE t.company_id = $1 AND s.company_id = t.company_id AND s.deleted_at IS NULL
-         AND s.tally_guid = t.tally_guid
-         AND ${key("s.item_name")} <> ${key("t.tally_item_name")}
-         AND NOT EXISTS (SELECT 1 FROM ${S}.stock_group_summary o
-              WHERE o.company_id = t.company_id AND o.deleted_at IS NULL
-                AND o.tally_guid = t.tally_guid AND ${key("o.item_name")} = ${key("t.tally_item_name")})
-         AND NOT EXISTS (SELECT 1 FROM ${S}.${table} x
-              WHERE x.company_id = t.company_id AND x.id <> t.id
-                AND ${key("x.tally_item_name")} = ${key("s.item_name")})
-    `, [companyId]);
-    renamed += moved.rowCount;
+    renamed += await moveRenamed(db, table, companyId);
 
+    // A GUID is taken from the item of the same name only when the record has
+    // none, or its own is gone from Tally and no other record holds the new one.
     await db.query(`
       UPDATE ${S}.${table} t
          SET tally_guid = s.tally_guid
@@ -42,6 +75,10 @@ export async function followTallyRenames(db, companyId) {
        WHERE t.company_id = $1 AND s.company_id = t.company_id AND s.deleted_at IS NULL
          AND s.tally_guid IS NOT NULL AND t.tally_guid IS DISTINCT FROM s.tally_guid
          AND ${key("s.item_name")} = ${key("t.tally_item_name")}
+         AND (t.tally_guid IS NULL OR NOT EXISTS (SELECT 1 FROM ${S}.stock_group_summary o
+              WHERE o.company_id = t.company_id AND o.deleted_at IS NULL AND o.tally_guid = t.tally_guid))
+         AND NOT EXISTS (SELECT 1 FROM ${S}.${table} x
+              WHERE x.company_id = t.company_id AND x.id <> t.id AND x.tally_guid = s.tally_guid)
     `, [companyId]);
   }
   return renamed;
@@ -189,8 +226,21 @@ async function unlink(db, companyId, item, keep) {
   }
 }
 
+// A record typed in earlier can hold the name a mapping is being corrected to.
+async function refuseIfLeftOver(db, table, companyId, match, values, what) {
+  const { rows } = await db.query(
+    `SELECT 1 FROM ${S}.${table} WHERE company_id = $1 AND tally_item_name IS NULL ${match} LIMIT 1`,
+    [companyId, ...values]
+  );
+  if (rows.length) throw failure(409, `${what} already exists from earlier. Use Remove mapping, then map this item with that name.`);
+}
+
 async function saveVehicle(db, companyId, { name, colour }, item, guid) {
   let row = await linkedRow(db, "vehicle_models", companyId, item);
+  if (row) {
+    await refuseIfLeftOver(db, "vehicle_models", companyId,
+      "AND lower(name) = lower($2) AND lower(coalesce(color, '')) = lower($3)", [name, colour], `A model "${name}" in ${colour}`);
+  }
   if (row && String(row.color ?? "").toLowerCase() !== colour.toLowerCase()) {
     await db.query(
       `UPDATE ${S}.vehicle_prices SET colour = $3 WHERE company_id = $1 AND model_id = $2 AND lower(trim(colour)) = lower(trim($4))`,
@@ -219,7 +269,9 @@ async function saveVehicle(db, companyId, { name, colour }, item, guid) {
 }
 
 async function saveAccessory(db, companyId, { name, rate, brand }, item, guid) {
-  const row = (await linkedRow(db, "accessories", companyId, item)) ?? (await db.query(
+  const linked = await linkedRow(db, "accessories", companyId, item);
+  if (linked) await refuseIfLeftOver(db, "accessories", companyId, "AND lower(name) = lower($2)", [name], `An accessory "${name}"`);
+  const row = linked ?? (await db.query(
     `SELECT id FROM ${S}.accessories WHERE company_id = $1 AND tally_item_name IS NULL AND lower(name) = lower($2) LIMIT 1`,
     [companyId, name]
   )).rows[0];
@@ -259,7 +311,11 @@ export async function saveMapping(db, companyId, input) {
     if (clean.type === "accessory") await saveAccessory(db, companyId, clean, item, guid);
     if (clean.type === "ignored") await saveIgnored(db, companyId, item, guid);
   } catch (error) {
-    if (error.code === "23505") throw failure(409, "Another Tally item already uses this name and colour");
+    if (error.code === "23505") {
+      throw failure(409, clean.type === "accessory"
+        ? "Another Tally item already uses this name"
+        : "Another Tally item already uses this name and colour");
+    }
     throw error;
   }
 }
@@ -271,6 +327,19 @@ export async function acknowledgeRename(db, companyId, item) {
       [companyId, item]
     );
   }
+}
+
+// The Tally item a booking of this model in this colour stands for. Each colour
+// is its own item, so another colour's is never returned.
+export async function vehicleTallyItem(db, companyId, modelId, colour) {
+  const { rows } = await db.query(`
+    SELECT max(s.tally_item_name) FILTER (WHERE lower(trim(s.color)) = lower(trim($3))) AS tally_item_name,
+           COALESCE(bool_or(s.tally_item_name IS NOT NULL), false) AS model_mapped
+      FROM ${S}.vehicle_models m
+      JOIN ${S}.vehicle_models s ON s.company_id = m.company_id AND lower(s.name) = lower(m.name)
+     WHERE m.company_id = $1 AND m.id = $2
+  `, [companyId, modelId, colour ?? ""]);
+  return rows[0];
 }
 
 // What the salesman may offer at this branch: mapped and in stock in its godown.

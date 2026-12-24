@@ -273,3 +273,63 @@ test("a person sees their own branches' godowns, or all when their role names no
     assert.deepEqual(await branchGodownsFor(COMPANY, 5, db), ["__test_g1"]);
   });
 });
+
+test("an invoice takes the item of the booked colour, never another colour's", async () => {
+  await withSchema(async (db) => {
+    const red = await mapped(db, "__test_RED", { name: "Zip", color: "Red" });
+    await mapped(db, "__test_BLUE", { name: "Zip", color: "Blue" });
+    const legacy = await insert(db, "vehicle_models", { company_id: COMPANY, name: "Old", color: "Red" });
+    const of = (id, colour) => service.vehicleTallyItem(db, COMPANY, id, colour);
+    assert.deepEqual(await of(red.id, " blue "), { tally_item_name: "__test_BLUE", model_mapped: true });
+    assert.deepEqual(await of(red.id, "Red"), { tally_item_name: "__test_RED", model_mapped: true });
+    assert.deepEqual(await of(red.id, "Green"), { tally_item_name: null, model_mapped: true });
+    assert.deepEqual(await of(legacy.id, "Red"), { tally_item_name: null, model_mapped: false });
+  });
+});
+
+test("a later rename after a collision cannot fail the sync", async () => {
+  await withSchema(async (db) => {
+    await master(db, "__test_one", { tally_guid: "g1" });
+    await master(db, "__test_two", { tally_guid: "g2" });
+    const one = await mapped(db, "__test_one", { tally_guid: "g1" });
+    const two = await mapped(db, "__test_two", { tally_guid: "g2" });
+    await db.query(`DELETE FROM ${SCHEMA}.stock_group_summary`);
+    await master(db, "__test_two", { tally_guid: "g1" });
+    await service.followTallyRenames(db, COMPANY);
+    assert.equal((await read(db, "vehicle_models", two.id)).tally_guid, "g2");
+    await rename(db, "__test_two", "__test_three", "g1");
+    await service.followTallyRenames(db, COMPANY);
+    assert.equal((await read(db, "vehicle_models", one.id)).tally_item_name, "__test_three");
+    assert.equal((await read(db, "vehicle_models", two.id)).tally_item_name, "__test_two");
+  });
+});
+
+test("two items swapping names keep their own records, and both are flagged", async () => {
+  await withSchema(async (db) => {
+    const a = await mapped(db, "__test_A", { tally_guid: "g1" });
+    const b = await mapped(db, "__test_B", { tally_guid: "g2" });
+    await master(db, "__test_B", { tally_guid: "g1" });
+    await master(db, "__test_A", { tally_guid: "g2" });
+    assert.equal(await service.followTallyRenames(db, COMPANY), 2);
+    const names = async (id) => { const r = await read(db, "vehicle_models", id); return [r.tally_item_name, r.previous_tally_name]; };
+    assert.deepEqual(await names(a.id), ["__test_B", "__test_A"]);
+    assert.deepEqual(await names(b.id), ["__test_A", "__test_B"]);
+  });
+});
+
+test("renaming onto an unlinked record says what is in the way", async () => {
+  await withSchema(async (db) => {
+    await master(db, "__test_1");
+    await insert(db, "vehicle_models", { company_id: COMPANY, name: "Typed", color: "Red" });
+    await insert(db, "accessories", { company_id: COMPANY, name: "Guard" });
+    await service.saveMapping(db, COMPANY, vehicle("__test_1", "Fresh"));
+    await assert.rejects(service.saveMapping(db, COMPANY, vehicle("__test_1", "typed")),
+      { status: 409, message: /earlier.*Remove mapping/ });
+
+    await master(db, "__test_2");
+    const accessory = (name) => ({ item_name: "__test_2", type: "accessory", name, rate: 1 });
+    await service.saveMapping(db, COMPANY, accessory("Mat"));
+    await assert.rejects(service.saveMapping(db, COMPANY, accessory("guard")),
+      { status: 409, message: /earlier.*Remove mapping/ });
+  });
+});

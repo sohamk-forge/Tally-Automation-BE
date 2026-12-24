@@ -118,3 +118,12 @@ test("stock lines use the mapped Tally item name", () => {
   assert.ok(!result.issues.some(issue => issue.startsWith("Stock item not synced")));
   assert.equal(result.vehicle.model, "TVS iQube");
 });
+
+test("a mapped model with no item in the booked colour is an issue, not a guess", () => {
+  const b = booking(), c = context();
+  b.model_mapped = true;
+  b.tally_item_name = null;
+  const result = buildVehicleSalesPreview(b, c);
+  assert.equal(result.stock_lines[0].tally_stock_item, null);
+  assert.ok(result.issues.includes("No Tally item is mapped for TVS iQube in White"));
+});
