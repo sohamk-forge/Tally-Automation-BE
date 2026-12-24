@@ -17,7 +17,7 @@ const { branchGodownsFor } = await import("../../src/services/memberPages.servic
 const knex = knexLib(knexConfig.development);
 after(() => knex.destroy());
 
-const TABLES = ["stock_group_summary", "vehicle_models", "accessories", "vehicle_prices", "stock_godown_balance", "branches", "member_roles"];
+const TABLES = ["stock_group_summary", "vehicle_models", "accessories", "vehicle_prices", "stock_godown_balance", "branches", "member_roles", "stock_batches"];
 const ROLLBACK = new Error("rollback");
 
 async function withSchema(run) {
@@ -38,6 +38,7 @@ async function withSchema(run) {
     await trx.raw(`CREATE UNIQUE INDEX vehicle_models_name_uq ON ${SCHEMA}.vehicle_models (company_id, lower(name))`);
     await trx.raw(`CREATE UNIQUE INDEX accessories_name_uq ON ${SCHEMA}.accessories (company_id, lower(name))`);
     await migration.up(trx);
+    await trx.raw(`CREATE TABLE ${SCHEMA}.bookings (id serial PRIMARY KEY, company_id int, branch_id int, model_id int, colour text, chassis_no text)`);
     await run(await trx.client.acquireConnection(), trx);
     throw ROLLBACK;
   }).catch((error) => { if (error !== ROLLBACK) throw error; });
@@ -341,5 +342,46 @@ test("renaming onto an unlinked record says what is in the way", async () => {
     await service.saveMapping(db, COMPANY, accessory("Mat"));
     await assert.rejects(service.saveMapping(db, COMPANY, accessory("guard")),
       { status: 409, message: /earlier.*Remove mapping/ });
+  });
+});
+
+const batch = (db, item_name, batch_no, quantity = 1, godown_name = "__test_godown") =>
+  insert(db, "stock_batches", { company_id: COMPANY, item_name, godown_name, batch_no, quantity });
+const booking = (db, row) => insert(db, "bookings", { company_id: COMPANY, ...row });
+
+test("a stock item lists its batches in the godown, with the booking that holds one", async () => {
+  await withSchema(async (db) => {
+    await master(db, "__test_ A");
+    await stock(db, "__test_ A", 2);
+    await batch(db, "__test_  A", "VIN2");
+    await batch(db, "__test_ A", "VIN1");
+    await batch(db, "__test_ A", "GONE", 0);
+    await batch(db, "__test_ A", "ELSEWHERE", 1, "__test_other");
+    const held = await booking(db, { chassis_no: " vin2 " });
+    const [item] = await service.listStockItems(db, COMPANY, ["__test_godown"]);
+    assert.deepEqual(item.batches, [{ batch_no: "VIN1", booking_id: null }, { batch_no: "VIN2", booking_id: held.id }]);
+  });
+});
+
+test("allocation offers only free batches of the booked model and colour in that godown", async () => {
+  await withSchema(async (db) => {
+    const red = await mapped(db, "__test_RED", { name: "Zip", color: "Red" });
+    await mapped(db, "__test_BLUE", { name: "Zip", color: "Blue" });
+    const branchId = await branch(db, "__test_godown");
+    await batch(db, "__test_RED", "R1");
+    await batch(db, "__test_BLUE", "B1");
+    await batch(db, "__test_BLUE", "B2");
+    await batch(db, "__test_BLUE", "B3", 1, "__test_other");
+    await booking(db, { chassis_no: "b2" });
+    const mine = await booking(db, { branch_id: branchId, model_id: red.id, colour: "blue" });
+    assert.deepEqual(await service.allocationBatches(db, COMPANY, mine.id), { reason: "", batches: ["B1"] });
+
+    const green = await booking(db, { branch_id: branchId, model_id: red.id, colour: "Green" });
+    assert.deepEqual(await service.allocationBatches(db, COMPANY, green.id), { reason: "not_mapped", batches: [] });
+    const nowhere = await booking(db, { branch_id: await branch(db, ""), model_id: red.id, colour: "Red" });
+    assert.deepEqual(await service.allocationBatches(db, COMPANY, nowhere.id), { reason: "no_godown", batches: [] });
+    await db.query(`DELETE FROM ${SCHEMA}.stock_batches`);
+    assert.deepEqual(await service.allocationBatches(db, COMPANY, mine.id), { reason: "no_stock", batches: [] });
+    await assert.rejects(service.allocationBatches(db, COMPANY + 1, mine.id), { status: 404 });
   });
 });

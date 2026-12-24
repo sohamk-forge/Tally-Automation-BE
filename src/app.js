@@ -234,7 +234,7 @@ import vehicleModelRoutes from "./api/vehicleModel.routes.js";
 import vehiclePriceRoutes from "./api/vehiclePrice.routes.js";
 
 import accessoriesRoutes from "./api/accessories.routes.js";
-import vehicleStockRoutes from "./api/vehicleStock.routes.js";
+import vehicleStockRoutes, { bookingStockRouter } from "./api/vehicleStock.routes.js";
 
 import financeSchemeRoutes from "./api/financeScheme.routes.js";
 
@@ -787,6 +787,12 @@ app.use(
     "/api/finance-schemes",
     ...requireSessionAndCompany(),
     financeSchemeRoutes
+);
+
+app.use(
+    "/api/bookings",
+    ...requireSessionAndCompany(),
+    bookingStockRouter
 );
 
 app.use(

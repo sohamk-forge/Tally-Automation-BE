@@ -3,7 +3,7 @@ import express from "express";
 import pool from "../db/index.js";
 import { assertCompanyAccess } from "../middleware/companyAccess.middleware.js";
 import { branchGodownsFor } from "../services/memberPages.service.js";
-import { acknowledgeRename, listStockItems, saveMapping, sellableIds } from "../services/stockMapping.service.js";
+import { acknowledgeRename, allocationBatches, listStockItems, saveMapping, sellableIds } from "../services/stockMapping.service.js";
 import { resolveUserId } from "../utils/resolveUserId.js";
 
 const router = express.Router();
@@ -55,6 +55,14 @@ router.get("/sellable", handle("load sellable stock", async (req, res, companyId
   const branchId = Number(req.query.branch_id);
   if (!validId(branchId)) return res.status(400).json({ success: false, message: "Valid branch_id is required" });
   return res.json({ success: true, data: await sellableIds(pool, companyId, branchId) });
+}));
+
+// Mounted under /api/bookings, so the booking's branch is checked like its other routes.
+export const bookingStockRouter = express.Router();
+bookingStockRouter.get("/:id/stock-batches", handle("load the batch numbers", async (req, res, companyId) => {
+  const bookingId = Number(req.params.id);
+  if (!validId(bookingId)) return res.status(400).json({ success: false, message: "Valid booking id is required" });
+  return res.json({ success: true, data: await allocationBatches(pool, companyId, bookingId) });
 }));
 
 export default router;

@@ -133,6 +133,27 @@ const mappings = async (db, companyId) => {
 };
 
 // Every item in these godowns, plus every mapped item no longer among them.
+// Batches holding stock in these godowns, by item, each with the booking it is
+// already given to. A vehicle's batch number is its chassis number.
+async function godownBatches(db, companyId, godowns) {
+  const { rows } = await db.query(`
+    SELECT b.item_name, b.batch_no,
+           (SELECT min(k.id) FROM ${S}.bookings k
+             WHERE k.company_id = $1 AND upper(trim(k.chassis_no)) = upper(trim(b.batch_no))) AS booking_id
+      FROM ${S}.stock_batches b
+     WHERE b.company_id = $1 AND b.quantity > 0 AND lower(trim(b.godown_name)) = ANY($2::text[])
+     GROUP BY b.item_name, b.batch_no
+     ORDER BY b.batch_no
+  `, [companyId, godowns.map((g) => g.trim().toLowerCase())]);
+  const byItem = new Map();
+  for (const { item_name, batch_no, booking_id } of rows) {
+    const k = jsKey(item_name);
+    if (!byItem.has(k)) byItem.set(k, []);
+    byItem.get(k).push({ batch_no, booking_id });
+  }
+  return byItem;
+}
+
 export async function listStockItems(db, companyId, godowns) {
   const { rows: balances } = await db.query(`
     SELECT godown_name, item_name, closing_qty::float AS quantity
@@ -171,9 +192,10 @@ export async function listStockItems(db, companyId, godowns) {
     };
   }
 
+  const batches = await godownBatches(db, companyId, godowns);
   const colours = linked.map((m) => m.colour).filter(Boolean);
   return [...items.values()]
-    .map((item) => ({ ...item, suggestion: { type: groupType.get(item.group_name) ?? "", ...suggestMapping(item.item_name, colours) } }))
+    .map((item) => ({ ...item, batches: batches.get(jsKey(item.item_name)) ?? [], suggestion: { type: groupType.get(item.group_name) ?? "", ...suggestMapping(item.item_name, colours) } }))
     .sort((a, b) => a.item_name.localeCompare(b.item_name, "en", { sensitivity: "base" }));
 }
 
@@ -341,4 +363,25 @@ export async function sellableIds(db, companyId, branchId) {
      ORDER BY id
   `, [companyId, godown])).rows.map((r) => r.id) : []);
   return { godown, model_ids: await ids("vehicle_models"), accessory_ids: await ids("accessories") };
+}
+
+// What can be given to a booking: free batches of its model and colour in the
+// booking branch's godown, or why there are none.
+export async function allocationBatches(db, companyId, bookingId) {
+  const booking = (await db.query(
+    `SELECT b.model_id, b.colour, COALESCE(TRIM(br.tally_godown), '') AS godown
+       FROM ${S}.bookings b
+       LEFT JOIN ${S}.branches br ON br.company_id = b.company_id AND br.id = b.branch_id
+      WHERE b.company_id = $1 AND b.id = $2`,
+    [companyId, bookingId]
+  )).rows[0];
+  if (!booking) throw failure(404, "Booking not found");
+  const none = (reason) => ({ reason, batches: [] });
+  if (!booking.godown) return none("no_godown");
+  const item = (await vehicleTallyItem(db, companyId, booking.model_id, booking.colour))?.tally_item_name;
+  if (!item) return none("not_mapped");
+  const free = ((await godownBatches(db, companyId, [booking.godown])).get(jsKey(item)) ?? [])
+    .filter((b) => b.booking_id === null || b.booking_id === bookingId)
+    .map((b) => b.batch_no);
+  return free.length ? { reason: "", batches: free } : none("no_stock");
 }
