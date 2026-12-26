@@ -162,6 +162,7 @@ router.get("/detections", async (req, res) => {
         const cameras = await pool.query(`
 
             SELECT
+                id,
                 camera_id,
                 camera_name,
                 direction
@@ -245,6 +246,55 @@ router.get("/detections", async (req, res) => {
             });
         }
 
+        const detectionIds = detections.rows.map(
+    row => String(row.id)
+);
+
+const localCorrections = await pool.query(`
+    SELECT
+        detection_id,
+        camera_config_id,
+        original_plate,
+        corrected_plate,
+        updated_at
+
+    FROM ${DB_SCHEMA}.service_camera_plate_corrections
+
+    WHERE company_id = $1
+        AND branch_id = $2
+        AND detection_id = ANY($3::bigint[])
+
+`, [companyId, branchId, detectionIds]);
+
+const localConfirmations = await pool.query(`
+    SELECT
+        detection_id,
+        camera_config_id,
+        job_id,
+        plate_number
+
+    FROM ${DB_SCHEMA}.service_camera_entry_confirmations
+
+    WHERE company_id = $1
+        AND branch_id = $2
+        AND detection_id = ANY($3::bigint[])
+
+`, [companyId, branchId, detectionIds]);
+
+const correctionMap = new Map(
+    localCorrections.rows.map(row => [
+        String(row.detection_id),
+        row
+    ])
+);
+
+const confirmationMap = new Map(
+    localConfirmations.rows.map(row => [
+        String(row.detection_id),
+        row
+    ])
+);
+
         // 10. Attach camera configuration
         const cameraMap = new Map(
             cameras.rows.map(camera => [
@@ -255,18 +305,59 @@ router.get("/detections", async (req, res) => {
 
         const data = detections.rows.map(row => {
 
-            const camera = cameraMap.get(row.camera_id);
+    const camera = cameraMap.get(row.camera_id);
 
-            return {
-                ...row,
-                camera_name: camera.camera_name,
-                configured_direction: camera.direction,
+    const savedCorrection =
+        correctionMap.get(String(row.id));
 
-                is_test_detection:
-                    typeof row.tracking_id === "string" &&
-                    row.tracking_id.startsWith("TEST_")
-            };
-        });
+    const correction =
+        savedCorrection?.camera_config_id === camera.id
+            ? savedCorrection
+            : null;
+
+    const savedConfirmation =
+        confirmationMap.get(String(row.id));
+
+    const confirmation =
+        savedConfirmation?.camera_config_id === camera.id
+            ? savedConfirmation
+            : null;
+
+    return {
+
+        ...row,
+
+        original_plate: correction
+            ? correction.original_plate
+            : row.plate_number,
+
+        corrected_plate:
+            correction?.corrected_plate ?? null,
+
+        plate_number:
+            confirmation?.plate_number ??
+            correction?.corrected_plate ??
+            row.plate_number,
+
+        is_corrected: Boolean(correction),
+
+        correction_updated_at:
+            correction?.updated_at ?? null,
+
+        entry_confirmed: Boolean(confirmation),
+
+        job_id: confirmation?.job_id ?? null,
+
+        camera_name: camera.camera_name,
+
+        configured_direction: camera.direction,
+
+        is_test_detection:
+            typeof row.tracking_id === "string" &&
+            /^TEST_/i.test(row.tracking_id.trim())
+
+    };
+});
 
         return res.status(200).json({
             success: true,
@@ -674,13 +765,11 @@ async function checkCameraEntryAccess(
     db,
     companyId,
     branchId,
-    userId
+    userId,
+    adminOnly = false
 ) {
-
     const access = await db.query(`
-
         SELECT 1
-
         FROM ${DB_SCHEMA}.member_roles mr
 
         JOIN ${DB_SCHEMA}.roles r
@@ -696,7 +785,14 @@ async function checkCameraEntryAccess(
             AND mr.revoked_at IS NULL
             AND r.is_active = true
             AND cm.is_it_team = false
-            AND r.key IN ('admin', 'manager')
+
+            AND (
+                r.key = 'admin'
+                OR (
+                    $4::boolean = false
+                    AND r.key = 'manager'
+                )
+            )
 
             AND (
                 mr.branch_id IS NULL
@@ -705,16 +801,370 @@ async function checkCameraEntryAccess(
 
         LIMIT 1
 
-    `, [companyId, userId, branchId]);
+    `, [companyId, userId, branchId, adminOnly]);
 
     if (!access.rowCount) {
-
         failCameraEntry(
             403,
-            "Manager or admin access required for this branch"
+            adminOnly
+                ? "Only this company's admin can correct number plates"
+                : "Manager or admin access required for this branch"
         );
     }
 }
+
+
+function normalizeCameraPlate(value) {
+
+    if (typeof value !== "string") {
+        failCameraEntry(400, "Valid vehicle number is required");
+    }
+
+    const plate = value
+        .trim()
+        .replace(/[\s-]+/g, "")
+        .toUpperCase();
+
+    const standardPlate =
+        /^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{1,4}$/;
+
+    const bhPlate =
+        /^\d{2}BH\d{4}[A-Z]{1,2}$/;
+
+    if (
+        !standardPlate.test(plate) &&
+        !bhPlate.test(plate)
+    ) {
+        failCameraEntry(
+            400,
+            "Invalid or unsupported vehicle registration number"
+        );
+    }
+
+    return plate;
+}
+
+async function lockCameraDetection(client, detectionId) {
+
+    await client.query(`
+        SELECT pg_advisory_xact_lock(
+            hashtextextended(
+                'service-camera-detection:' || $1::text,
+                0
+            )
+        )
+    `, [detectionId]);
+}
+
+// PATCH /api/cameras/detections/:id
+router.patch("/detections/:id", async (req, res) => {
+
+    let client;
+    let transactionStarted = false;
+
+    try {
+
+        const companyId = parseId(req.body?.company_id);
+        const branchId = parseId(req.body?.branch_id);
+        const detectionId = parseDetectionId(req.params.id);
+
+        // 1. Validate request
+        if (!companyId || !branchId || !detectionId) {
+            failCameraEntry(
+                400,
+                "Valid company_id, branch_id and detection ID are required"
+            );
+        }
+
+        const correctedPlate = normalizeCameraPlate(
+            req.body?.plate_number
+        );
+
+        // 2. Authenticate user
+        const userId = req.session
+            ? await resolveUserId(req)
+            : null;
+
+        if (!userId) {
+            failCameraEntry(401, "Unauthenticated user");
+        }
+
+        // 3. Validate company access
+        if (!(await assertCompanyAccess(
+            req,
+            res,
+            companyId
+        ))) {
+            return;
+        }
+
+        // 4. Allow only admin
+        await checkCameraEntryAccess(
+            pool,
+            companyId,
+            branchId,
+            userId,
+            true
+        );
+
+        // 5. Fetch authorized active entry cameras
+        const cameras = await pool.query(`
+            SELECT sc.id, sc.camera_id
+            FROM ${DB_SCHEMA}.service_cameras sc
+
+            JOIN ${DB_SCHEMA}.branches b
+                ON b.company_id = sc.company_id
+                AND b.id = sc.branch_id
+
+            WHERE sc.company_id = $1
+                AND sc.branch_id = $2
+                AND sc.is_active = true
+                AND b.is_active = true
+                AND sc.direction <> 'exit'
+
+        `, [companyId, branchId]);
+
+        if (!cameras.rowCount) {
+            failCameraEntry(
+                404,
+                "No active entry cameras configured for this branch"
+            );
+        }
+
+        const cameraIds = cameras.rows.map(
+            camera => camera.camera_id
+        );
+
+        // 6. Read detection from remote database
+        let detectionResult;
+
+        try {
+
+            detectionResult = await cameraPool.query(`
+                SELECT
+                    id,
+                    camera_id,
+                    plate_number,
+                    status,
+                    tracking_id,
+                    detected_at,
+                    NOW() AS checked_at
+
+                FROM app_test.number_plate_detections
+
+                WHERE id = $1::bigint
+                    AND camera_id = ANY($2::text[])
+
+                LIMIT 1
+
+            `, [detectionId, cameraIds]);
+
+        } catch (error) {
+
+            console.error(
+                "[Camera Correction Database]",
+                error.code
+            );
+
+            failCameraEntry(
+                503,
+                "Camera detection database is unavailable"
+            );
+        }
+
+        if (!detectionResult.rowCount) {
+            failCameraEntry(
+                404,
+                "Camera detection not found for this branch"
+            );
+        }
+
+        const detection = detectionResult.rows[0];
+
+        // 7. Start local transaction
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+        transactionStarted = true;
+
+        await lockCameraDetection(client, detectionId);
+
+        await checkCameraEntryAccess(
+            client,
+            companyId,
+            branchId,
+            userId,
+            true
+        );
+
+        // 8. Revalidate camera mapping
+        const mappedCamera = await client.query(`
+            SELECT sc.id
+
+            FROM ${DB_SCHEMA}.service_cameras sc
+
+            JOIN ${DB_SCHEMA}.branches b
+                ON b.company_id = sc.company_id
+                AND b.id = sc.branch_id
+
+            WHERE sc.company_id = $1
+                AND sc.branch_id = $2
+                AND sc.camera_id = $3
+                AND sc.is_active = true
+                AND b.is_active = true
+                AND sc.direction <> 'exit'
+
+            FOR SHARE OF sc, b
+
+        `, [
+            companyId,
+            branchId,
+            detection.camera_id
+        ]);
+
+        if (!mappedCamera.rowCount) {
+            failCameraEntry(
+                409,
+                "Camera configuration is no longer active"
+            );
+        }
+
+        const cameraConfigId = mappedCamera.rows[0].id;
+
+        // 9. Block correction after entry confirmation
+        const existingConfirmation = await client.query(`
+            SELECT id
+            FROM ${DB_SCHEMA}.service_camera_entry_confirmations
+            WHERE detection_id = $1::bigint
+
+        `, [detectionId]);
+
+        if (existingConfirmation.rowCount) {
+            failCameraEntry(
+                409,
+                "Number plate cannot be modified after vehicle entry confirmation"
+            );
+        }
+
+        // 10. Validate detection
+        if (detection.status !== "confirmed") {
+            failCameraEntry(
+                409,
+                "Only confirmed camera detections can be corrected"
+            );
+        }
+
+        if (
+            typeof detection.tracking_id !== "string" ||
+            !detection.tracking_id.trim() ||
+            /^TEST_/i.test(detection.tracking_id.trim())
+        ) {
+            failCameraEntry(
+                409,
+                "Test or unverified camera detections cannot be corrected"
+            );
+        }
+
+        const detectionAge =
+            new Date(detection.checked_at).getTime() -
+            new Date(detection.detected_at).getTime();
+
+        if (
+            !Number.isFinite(detectionAge) ||
+            detectionAge < 0 ||
+            detectionAge > 30 * 60 * 1000
+        ) {
+            failCameraEntry(
+                409,
+                "Camera detection is expired or has an invalid timestamp"
+            );
+        }
+
+        // 11. Save or update local correction
+        const correction = await client.query(`
+            INSERT INTO
+                ${DB_SCHEMA}.service_camera_plate_corrections AS existing
+            (
+                company_id,
+                branch_id,
+                camera_config_id,
+                detection_id,
+                original_plate,
+                corrected_plate,
+                corrected_by
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7
+            )
+
+            ON CONFLICT (detection_id)
+
+            DO UPDATE SET
+                corrected_plate = EXCLUDED.corrected_plate,
+                corrected_by = EXCLUDED.corrected_by,
+                updated_at = CURRENT_TIMESTAMP
+
+            WHERE existing.company_id = EXCLUDED.company_id
+                AND existing.branch_id = EXCLUDED.branch_id
+                AND existing.camera_config_id =
+                    EXCLUDED.camera_config_id
+
+            RETURNING *
+
+        `, [
+            companyId,
+            branchId,
+            cameraConfigId,
+            detectionId,
+            detection.plate_number,
+            correctedPlate,
+            userId
+        ]);
+
+        if (!correction.rowCount) {
+            failCameraEntry(
+                409,
+                "Detection belongs to a different camera configuration"
+            );
+        }
+
+        await client.query("COMMIT");
+        transactionStarted = false;
+
+        return res.status(200).json({
+            success: true,
+            message: "Vehicle number plate corrected successfully",
+            data: {
+                ...correction.rows[0],
+                plate_number: correction.rows[0].corrected_plate,
+                is_corrected: true
+            }
+        });
+
+    } catch (error) {
+
+        if (client && transactionStarted) {
+            await client.query("ROLLBACK")
+                .catch(console.error);
+        }
+
+        if (!error.status) {
+            console.error("[Camera Plate Correction]", error);
+        }
+
+        return res.status(error.status || 500).json({
+            success: false,
+            message: error.status
+                ? error.message
+                : "Failed to correct vehicle number plate"
+        });
+
+    } finally {
+
+        client?.release();
+
+    }
+});
 
 // POST /api/cameras/detections/:id/confirm-entry
 router.post(
@@ -900,32 +1350,6 @@ router.post(
                 );
             }
 
-            // 9. Normalize the plate
-            const plate = String(
-                detection.plate_number ?? ""
-            )
-                .trim()
-                .replace(/[\s-]+/g, "")
-                .toUpperCase();
-
-            // Standard Indian and BH registration formats
-            const standardPlate =
-                /^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{1,4}$/;
-
-            const bhPlate =
-                /^\d{2}BH\d{4}[A-Z]{1,2}$/;
-
-            if (
-                !standardPlate.test(plate) &&
-                !bhPlate.test(plate)
-            ) {
-
-                failCameraEntry(
-                    400,
-                    "Invalid or unsupported detected registration number"
-                );
-            }
-
             // 10. Reject old or future detections
             const detectionAge =
                 new Date(detection.checked_at).getTime() -
@@ -951,6 +1375,8 @@ router.post(
             await client.query("BEGIN");
 
             transactionStarted = true;
+
+            await lockCameraDetection(client, detectionId);
 
             // Revalidate access before writing
             await checkCameraEntryAccess(
@@ -1025,6 +1451,30 @@ router.post(
                     "Camera detection has already been processed"
                 );
             }
+
+            const correctionResult = await client.query(`
+    SELECT corrected_plate
+
+    FROM ${DB_SCHEMA}.service_camera_plate_corrections
+
+    WHERE detection_id = $1::bigint
+        AND company_id = $2
+        AND branch_id = $3
+        AND camera_config_id = $4
+
+    LIMIT 1
+
+`, [
+    detectionId,
+    companyId,
+    branchId,
+    camera.id
+]);
+
+const plate = normalizeCameraPlate(
+    correctionResult.rows[0]?.corrected_plate ??
+    detection.plate_number
+);
 
             // 13. Create job using shared service
             const job = await createServiceJobEntry(

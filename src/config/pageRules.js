@@ -179,6 +179,11 @@ if (
     return [G, G];
 }
 
+// Admin-only camera number plate correction
+if (/^\/api\/cameras\/detections\/\d+\/?$/.test(path)) {
+    return [G, G];
+}
+
   const hit = SORTED.find(
     ([prefix]) =>
       path === prefix || path.startsWith(prefix + "/")
