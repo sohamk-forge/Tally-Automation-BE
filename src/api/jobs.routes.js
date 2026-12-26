@@ -2623,6 +2623,697 @@ router.post("/:id/handover", async (req, res) => {
     }
 });
 
+// POST /api/jobs/:id/gate-pass
+router.post("/:id/gate-pass", async (req, res) => {
+
+    let client;
+
+    try {
+
+        const jobId = parseId(req.params.id);
+        const companyId = parseId(req.body?.company_id);
+        const branchId = parseId(req.body?.branch_id);
+
+        // 1. Validate IDs
+        if (!jobId || !companyId || !branchId) {
+
+            fail(
+                400,
+                "Valid job_id, company_id and branch_id are required"
+            );
+        }
+
+        // 2. Authenticate user
+        const userId = req.session
+            ? await resolveUserId(req)
+            : null;
+
+        if (!userId) {
+            fail(401, "Unauthenticated");
+        }
+
+        // 3. Validate company access
+        if (!(await assertCompanyAccess(
+            req,
+            res,
+            companyId
+        ))) {
+            return;
+        }
+
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+        // 4. Validate admin, manager or assigned advisor
+        const job = await lockAuthorizedServiceJob(client, {
+
+            companyId,
+            branchId,
+            jobId,
+            userId,
+            allowAdvisor: true
+
+        });
+
+        // 5. Check whether gate pass already exists
+        const existing = await client.query(
+            `
+            SELECT *
+            FROM ${DB_SCHEMA}.service_gate_passes
+
+            WHERE company_id = $1
+                AND branch_id = $2
+                AND job_id = $3
+            `,
+            [companyId, branchId, jobId]
+        );
+
+        if (existing.rowCount) {
+
+            await client.query("COMMIT");
+
+            return res.status(200).json({
+                success: true,
+                message: "Service gate pass already issued",
+                data: existing.rows[0]
+            });
+        }
+
+        // 6. Validate vehicle handover status
+        if (job.status !== "COMPLETED") {
+
+            fail(
+                409,
+                "Vehicle handover must be completed before issuing gate pass"
+            );
+        }
+
+        if (job.exit_at) {
+
+            fail(
+                409,
+                "Vehicle has already exited"
+            );
+        }
+
+        // 7. Verify actual vehicle handover
+        const handoverResult = await client.query(
+            `
+            SELECT id, metadata, at
+
+            FROM ${DB_SCHEMA}.job_events
+
+            WHERE company_id = $1
+                AND job_id = $2
+                AND event_type = 'vehicle_handover'
+                AND from_status = 'READY_FOR_DELIVERY'
+                AND to_status = 'COMPLETED'
+
+            ORDER BY id DESC
+            LIMIT 1
+            `,
+            [companyId, jobId]
+        );
+
+        if (!handoverResult.rowCount) {
+
+            fail(
+                409,
+                "Vehicle handover confirmation is required"
+            );
+        }
+
+        const handover = handoverResult.rows[0];
+
+        // 8. Verify the payment linked to handover
+        const paymentEventId = parseId(
+            handover.metadata?.payment_event_id
+        );
+
+        if (!paymentEventId) {
+
+            fail(
+                409,
+                "Valid payment confirmation is required"
+            );
+        }
+
+        const paymentResult = await client.query(
+            `
+            SELECT id, metadata, at
+
+            FROM ${DB_SCHEMA}.job_events
+
+            WHERE id = $1
+                AND company_id = $2
+                AND job_id = $3
+                AND event_type = 'payment_received'
+                AND from_status = 'WAITING_PAYMENT'
+                AND to_status = 'READY_FOR_DELIVERY'
+            `,
+            [
+                paymentEventId,
+                companyId,
+                jobId
+            ]
+        );
+
+        if (!paymentResult.rowCount) {
+
+            fail(
+                409,
+                "Payment confirmation is required before issuing gate pass"
+            );
+        }
+
+        const payment = paymentResult.rows[0];
+
+        const paidAmount = servicePaymentCents(
+            payment.metadata?.payment_amount
+        );
+
+        const estimate = servicePaymentCents(job.estimate);
+
+        if (
+            paidAmount === null ||
+            estimate === null ||
+            paidAmount !== estimate
+        ) {
+
+            fail(
+                409,
+                "Valid completed payment is required before issuing gate pass"
+            );
+        }
+
+        // 9. Fetch company, branch and advisor details
+        const detailsResult = await client.query(
+            `
+            SELECT
+                c.name AS company_name,
+                b.name AS branch_name,
+                b.code AS branch_code,
+                e.name AS advisor_name
+
+            FROM ${DB_SCHEMA}.companies c
+
+            JOIN ${DB_SCHEMA}.branches b
+                ON b.company_id = c.id
+
+            LEFT JOIN ${DB_SCHEMA}.employees e
+                ON e.company_id = c.id
+                AND e.branch_id = b.id
+                AND e.id = $3
+
+            WHERE c.id = $1
+                AND b.id = $2
+            `,
+            [
+                companyId,
+                branchId,
+                job.advisor_id
+            ]
+        );
+
+        const details = detailsResult.rows[0];
+
+        // 10. Generate branch-wise gate pass number
+        const sequence = await client.query(
+            `
+            INSERT INTO
+                ${DB_SCHEMA}.service_gate_pass_sequences AS s (
+                    company_id,
+                    branch_id,
+                    last_number
+                )
+
+            VALUES ($1, $2, 1)
+
+            ON CONFLICT (company_id, branch_id)
+
+            DO UPDATE SET
+                last_number = s.last_number + 1
+
+            RETURNING last_number
+            `,
+            [companyId, branchId]
+        );
+
+        const gatePassNo =
+            "SGP-" +
+            String(sequence.rows[0].last_number)
+                .padStart(5, "0");
+
+        // 11. Prepare original print details
+        const snapshot = {
+
+            company_name: details.company_name,
+            branch_name: details.branch_name,
+            branch_code: details.branch_code,
+
+            job_card_no: job.job_card_no,
+            plate: job.plate,
+            job_type: job.job_type,
+
+            customer_name: job.customer_name,
+            vehicle_model_name: job.vehicle_model_name,
+
+            advisor_name: details.advisor_name,
+
+            estimate: job.estimate,
+
+            payment_amount:
+                payment.metadata.payment_amount,
+
+            payment_mode:
+                payment.metadata.payment_mode,
+
+            payment_status: "PAID",
+
+            payment_at: payment.at,
+            handover_at: handover.at
+
+        };
+
+        // 12. Create service gate pass
+        const inserted = await client.query(
+            `
+            INSERT INTO ${DB_SCHEMA}.service_gate_passes (
+
+                company_id,
+                branch_id,
+                job_id,
+                gate_pass_no,
+                payment_event_id,
+                handover_event_id,
+                snapshot,
+                issued_by
+
+            )
+
+            VALUES (
+                $1, $2, $3, $4,
+                $5, $6, $7::jsonb, $8
+            )
+
+            RETURNING *
+            `,
+            [
+                companyId,
+                branchId,
+                jobId,
+                gatePassNo,
+                payment.id,
+                handover.id,
+                JSON.stringify(snapshot),
+                userId
+            ]
+        );
+
+        const gatePass = inserted.rows[0];
+
+        // 13. Record gate pass issue history
+        await client.query(
+            `
+            INSERT INTO ${DB_SCHEMA}.job_events (
+
+                company_id,
+                job_id,
+                event_type,
+                from_status,
+                to_status,
+                user_id,
+                metadata
+
+            )
+
+            VALUES (
+                $1,
+                $2,
+                'service_gate_pass_issued',
+                'COMPLETED',
+                'COMPLETED',
+                $3,
+                $4::jsonb
+            )
+            `,
+            [
+                companyId,
+                jobId,
+                userId,
+                JSON.stringify({
+                    gate_pass_id: gatePass.id,
+                    gate_pass_no: gatePassNo
+                })
+            ]
+        );
+
+        await client.query("COMMIT");
+
+        return res.status(201).json({
+
+            success: true,
+
+            message:
+                "Service gate pass issued successfully",
+
+            data: gatePass
+
+        });
+
+    } catch (error) {
+
+        if (client) {
+
+            await client.query("ROLLBACK")
+                .catch(console.error);
+        }
+
+        if (!error.status) {
+
+            console.error(
+                "[Service Gate Pass]",
+                error
+            );
+        }
+
+        return res.status(error.status || 500).json({
+
+            success: false,
+
+            message: error.status
+                ? error.message
+                : "Failed to issue service gate pass"
+
+        });
+
+    } finally {
+
+        client?.release();
+    }
+
+});
+
+// Escape all dynamic values before rendering HTML
+function escapeGatePassHtml(value) {
+
+    return String(value ?? "—").replace(
+        /[&<>"']/g,
+        char => ({
+            "&": "&amp;",
+            "<": "&lt;",
+            ">": "&gt;",
+            '"': "&quot;",
+            "'": "&#39;"
+        })[char]
+    );
+}
+
+// Render the original issued gate pass
+function renderServiceGatePass(pass) {
+
+    const s = pass.snapshot;
+    const e = escapeGatePassHtml;
+
+    const issuedAt = new Intl.DateTimeFormat("en-IN", {
+        dateStyle: "medium",
+        timeStyle: "short",
+        timeZone: "Asia/Kolkata"
+    }).format(new Date(pass.issued_at));
+
+    return `
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>${e(pass.gate_pass_no)} - Service Gate Pass</title>
+
+    <style>
+        @page {
+            size: A5 portrait;
+            margin: 10mm;
+        }
+
+        body {
+            font-family: Arial, sans-serif;
+            color: #111;
+            font-size: 13px;
+        }
+
+        .gate-pass {
+            max-width: 540px;
+            margin: auto;
+            border: 1px solid #333;
+            padding: 20px;
+        }
+
+        h2, h3, .center {
+            text-align: center;
+            margin: 6px 0;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 16px;
+        }
+
+        td {
+            padding: 8px;
+            border-bottom: 1px solid #ddd;
+            overflow-wrap: anywhere;
+        }
+
+        td:first-child {
+            width: 42%;
+            font-weight: bold;
+        }
+
+        .paid {
+            font-weight: bold;
+        }
+
+        .signatures {
+            display: flex;
+            justify-content: space-between;
+            margin-top: 55px;
+            gap: 16px;
+        }
+
+        @media print {
+            .gate-pass {
+                margin: 0;
+            }
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="gate-pass">
+
+        <h2>${e(s.company_name)}</h2>
+
+        <p class="center">${e(s.branch_name)}</p>
+
+        <h3>SERVICE GATE PASS</h3>
+
+        <table>
+
+            <tr>
+                <td>Gate Pass No.</td>
+                <td>${e(pass.gate_pass_no)}</td>
+            </tr>
+
+            <tr>
+                <td>Issued Date & Time</td>
+                <td>${e(issuedAt)}</td>
+            </tr>
+
+            <tr>
+                <td>Job Card No.</td>
+                <td>${e(s.job_card_no)}</td>
+            </tr>
+
+            <tr>
+                <td>Vehicle Number</td>
+                <td>${e(s.plate)}</td>
+            </tr>
+
+            <tr>
+                <td>Customer Name</td>
+                <td>${e(s.customer_name)}</td>
+            </tr>
+
+            <tr>
+                <td>Vehicle Model</td>
+                <td>${e(s.vehicle_model_name)}</td>
+            </tr>
+
+            <tr>
+                <td>Service Type</td>
+                <td>${e(s.job_type)}</td>
+            </tr>
+
+            <tr>
+                <td>Service Advisor</td>
+                <td>${e(s.advisor_name)}</td>
+            </tr>
+
+            <tr>
+                <td>Payment Amount</td>
+                <td>₹ ${e(s.payment_amount)}</td>
+            </tr>
+
+            <tr>
+                <td>Payment Mode</td>
+                <td>${e(s.payment_mode)}</td>
+            </tr>
+
+            <tr>
+                <td>Payment Status</td>
+                <td class="paid">${e(s.payment_status)}</td>
+            </tr>
+
+        </table>
+
+        <div class="signatures">
+            <span>Advisor Signature</span>
+            <span>Security Signature</span>
+        </div>
+
+    </div>
+
+</body>
+</html>
+    `;
+}
+
+// GET /api/jobs/:id/gate-pass/print
+router.get("/:id/gate-pass/print", async (req, res) => {
+
+    let client;
+
+    try {
+
+        const jobId = parseId(req.params.id);
+        const companyId = parseId(req.query.company_id);
+        const branchId = parseId(req.query.branch_id);
+
+        // 1. Validate IDs
+        if (!jobId || !companyId || !branchId) {
+
+            fail(
+                400,
+                "Valid job_id, company_id and branch_id are required"
+            );
+        }
+
+        // 2. Authenticate user
+        const userId = req.session
+            ? await resolveUserId(req)
+            : null;
+
+        if (!userId) {
+            fail(401, "Unauthenticated");
+        }
+
+        // 3. Validate company access
+        if (!(await assertCompanyAccess(
+            req,
+            res,
+            companyId
+        ))) {
+            return;
+        }
+
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+
+        // 4. Authorize admin, manager or assigned advisor
+        await lockAuthorizedServiceJob(client, {
+
+            companyId,
+            branchId,
+            jobId,
+            userId,
+            allowAdvisor: true
+
+        });
+
+        // 5. Fetch the original gate pass
+        const result = await client.query(
+            `
+            SELECT *
+
+            FROM ${DB_SCHEMA}.service_gate_passes
+
+            WHERE company_id = $1
+                AND branch_id = $2
+                AND job_id = $3
+            `,
+            [companyId, branchId, jobId]
+        );
+
+        if (!result.rowCount) {
+
+            fail(
+                404,
+                "Service gate pass not found"
+            );
+        }
+
+        const html = renderServiceGatePass(result.rows[0]);
+
+        await client.query("COMMIT");
+
+        // 6. Return printable HTML
+        return res
+            .status(200)
+            .set("Cache-Control", "no-store")
+            .set(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
+            )
+            .type("html")
+            .send(html);
+
+    } catch (error) {
+
+        if (client) {
+
+            await client.query("ROLLBACK")
+                .catch(console.error);
+        }
+
+        if (!error.status) {
+
+            console.error(
+                "[Print Service Gate Pass]",
+                error
+            );
+        }
+
+        return res.status(error.status || 500).json({
+
+            success: false,
+
+            message: error.status
+                ? error.message
+                : "Failed to print service gate pass"
+
+        });
+
+    } finally {
+
+        client?.release();
+
+    }
+
+});
+
 // POST /api/jobs/:id/exit
 router.post("/:id/exit", async (req, res) => {
     let client;
@@ -2699,6 +3390,36 @@ router.post("/:id/exit", async (req, res) => {
             fail(409, "Vehicle handover confirmation is required");
         }
 
+                // Verify service gate pass was issued
+        const gatePass = await client.query(
+            `
+            SELECT id, gate_pass_no
+
+            FROM ${DB_SCHEMA}.service_gate_passes
+
+            WHERE company_id = $1
+                AND branch_id = $2
+                AND job_id = $3
+                AND handover_event_id = $4
+
+            LIMIT 1
+            `,
+            [
+                companyId,
+                branchId,
+                jobId,
+                handover.rows[0].id
+            ]
+        );
+
+        if (!gatePass.rowCount) {
+
+            fail(
+                409,
+                "Service gate pass must be issued before vehicle exit"
+            );
+        }
+
         // Record physical vehicle exit
         const updated = await client.query(
             `
@@ -2742,7 +3463,9 @@ router.post("/:id/exit", async (req, res) => {
                 JSON.stringify({
                     plate: job.plate,
                     source: "manual",
-                    handover_event_id: handover.rows[0].id
+                    handover_event_id: handover.rows[0].id,
+                    gate_pass_id: gatePass.rows[0].id,
+                    gate_pass_no: gatePass.rows[0].gate_pass_no
                 })
             ]
         );

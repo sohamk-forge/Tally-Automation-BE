@@ -149,6 +149,12 @@ export const ruleFor = (path) => {
     return [G, []];
   }
 
+    // Service handover and gate pass.
+  // Existing job-level authorization checks the role and branch.
+  if (/^\/api\/jobs\/\d+\/(?:handover|exit|gate-pass(?:\/print)?)\/?$/.test(path)) {
+    return [G, G];
+}
+
   // Service module - payment confirmation
   if (/^\/api\/jobs\/\d+\/payment-received\/?$/.test(path)) {
     return [
