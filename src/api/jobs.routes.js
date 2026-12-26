@@ -177,8 +177,13 @@ router.get("/", async (req, res) => {
                 AND mr.revoked_at IS NULL
                 AND r.is_active = true
                 AND cm.is_it_team = false
-                AND r.key IN ('admin', 'manager')
-
+                AND (
+    r.key IN ('admin', 'manager')
+    OR (
+        r.key = 'cashier'
+        AND $4::text = 'WAITING_PAYMENT'
+    )
+)
                 AND (
                     mr.branch_id IS NULL
                     OR mr.branch_id = $3
@@ -186,17 +191,16 @@ router.get("/", async (req, res) => {
 
             LIMIT 1
 
-        `, [companyId, userId, branchId]);
+        `, [companyId, userId, branchId, status]);
 
         if (!access.rowCount) {
 
-            fail(
-                403,
-                "Manager or admin access required for this branch"
-            );
+    fail(
+        403,
+        "Admin or manager access required for this branch. Cashiers can only view WAITING_PAYMENT jobs."
+    );
 
-        }
-
+}
         // 7. Validate branch
         const branch = await client.query(`
 

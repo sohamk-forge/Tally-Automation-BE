@@ -143,6 +143,12 @@ const SORTED = [...PAGE_RULES].sort((a, b) => b[0].length - a[0].length);
 // Returns [readRule, writeRule] for a path, or null when no entry covers it.
 export const ruleFor = (path) => {
 
+    // Service job list: route enforces role,
+  // company, branch and cashier status restrictions.
+  if (/^\/api\/jobs\/?$/.test(path)) {
+    return [G, []];
+  }
+
   // Service module - payment confirmation
   if (/^\/api\/jobs\/\d+\/payment-received\/?$/.test(path)) {
     return [
