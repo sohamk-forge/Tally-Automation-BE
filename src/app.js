@@ -14,7 +14,7 @@ import dbPool from "./db/index.js";
 
 import { verifySession } from "supertokens-node/recipe/session/framework/express/index.js";
 import { createBranchesRouter } from "./api/branches.routes.js";
-
+import { createServiceBaysRouter } from "./api/serviceBays.routes.js";
 import { requireSessionOrApiKey } from "./middleware/sessionOrApiKey.middleware.js";
 import { requireCompanyAccess } from "./middleware/companyAccess.middleware.js";
 
@@ -458,6 +458,14 @@ app.use(
     db: dbPool,
     auth: verifySession()
   })
+);
+
+app.use(
+    "/api/service-bays",
+    createServiceBaysRouter({
+        db: dbPool,
+        auth: verifySession()
+    })
 );
 
 /* =================================
