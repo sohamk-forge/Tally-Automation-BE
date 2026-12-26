@@ -4265,6 +4265,459 @@ function isValidServiceReportDate(value) {
         date.toISOString().slice(0, 10) === value;
 }
 
+
+// GET /api/jobs/mechanic-performance
+router.get("/mechanic-performance", async (req, res) => {
+
+    let client;
+    let transactionStarted = false;
+
+    try {
+
+        const companyId = parseId(req.query.company_id);
+        const branchId = parseId(req.query.branch_id);
+
+        const mechanicId =
+            req.query.mechanic_id === undefined
+                ? null
+                : parseId(req.query.mechanic_id);
+
+        let fromDate = req.query.from_date;
+        let toDate = req.query.to_date;
+
+        // 1. Validate company and branch
+        if (!companyId || !branchId) {
+            fail(
+                400,
+                "Valid company_id and branch_id are required"
+            );
+        }
+
+        if (
+            req.query.mechanic_id !== undefined &&
+            !mechanicId
+        ) {
+            fail(400, "Valid mechanic_id is required");
+        }
+
+        // 2. Authenticate user
+        const userId = req.session
+            ? await resolveUserId(req)
+            : null;
+
+        if (!userId) {
+            fail(401, "Unauthenticated");
+        }
+
+        // 3. Validate company access
+        if (!(await assertCompanyAccess(
+            req,
+            res,
+            companyId
+        ))) {
+            return;
+        }
+
+        client = await pool.connect();
+
+        await client.query(`
+            BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY
+        `);
+
+        transactionStarted = true;
+
+        // 4. Validate admin or manager access
+        const access = await client.query(`
+            SELECT 1
+
+            FROM ${DB_SCHEMA}.member_roles mr
+
+            JOIN ${DB_SCHEMA}.roles r
+                ON r.id = mr.role_id
+                AND r.company_id = mr.company_id
+
+            JOIN ${DB_SCHEMA}.company_members cm
+                ON cm.company_id = mr.company_id
+                AND cm.user_id = mr.user_id
+
+            WHERE mr.company_id = $1
+                AND mr.user_id = $2
+                AND mr.revoked_at IS NULL
+                AND r.is_active = true
+                AND cm.is_it_team = false
+                AND r.key IN ('admin', 'manager')
+
+                AND (
+                    mr.branch_id IS NULL
+                    OR mr.branch_id = $3
+                )
+
+            LIMIT 1
+
+        `, [companyId, userId, branchId]);
+
+        if (!access.rowCount) {
+            fail(
+                403,
+                "Manager or admin access required for this branch"
+            );
+        }
+
+        // 5. Validate active branch
+        const branch = await client.query(`
+            SELECT id, name
+            FROM ${DB_SCHEMA}.branches
+
+            WHERE company_id = $1
+                AND id = $2
+                AND is_active = true
+
+        `, [companyId, branchId]);
+
+        if (!branch.rowCount) {
+            fail(404, "Active branch not found");
+        }
+
+        // 6. Default report date to today in IST
+        if (
+            fromDate === undefined &&
+            toDate === undefined
+        ) {
+
+            const todayResult = await client.query(`
+                SELECT (
+                    NOW() AT TIME ZONE 'Asia/Kolkata'
+                )::date::text AS today
+            `);
+
+            fromDate = todayResult.rows[0].today;
+            toDate = fromDate;
+        }
+
+        // 7. Validate date range
+        if (
+            !isValidServiceReportDate(fromDate) ||
+            !isValidServiceReportDate(toDate) ||
+            fromDate.startsWith("0000") ||
+            toDate.startsWith("0000") ||
+            fromDate > toDate
+        ) {
+            fail(
+                400,
+                "Valid report date range is required"
+            );
+        }
+
+        const reportDays =
+            (Date.parse(toDate) - Date.parse(fromDate))
+            / 86400000 + 1;
+
+        if (reportDays > 90) {
+            fail(
+                400,
+                "Maximum report date range is 90 days"
+            );
+        }
+
+        // 8. Fetch mechanic performance
+        const result = await client.query(`
+
+            WITH bounds AS (
+
+                SELECT
+                    (
+                        $3::date::timestamp
+                        AT TIME ZONE 'Asia/Kolkata'
+                    ) AS start_at,
+
+                    (
+                        ($4::date + 1)::timestamp
+                        AT TIME ZONE 'Asia/Kolkata'
+                    ) AS end_at
+
+            ),
+
+            completed_jobs AS (
+
+                SELECT DISTINCT
+                    je.employee_id AS mechanic_id,
+                    je.job_id,
+                    jc.job_type
+
+                FROM ${DB_SCHEMA}.job_events je
+
+                JOIN ${DB_SCHEMA}.job_cards jc
+                    ON jc.company_id = je.company_id
+                    AND jc.id = je.job_id
+
+                CROSS JOIN bounds b
+
+                WHERE je.company_id = $1
+                    AND jc.branch_id = $2
+
+                    AND je.event_type = 'service_completed'
+
+                    AND je.employee_id IS NOT NULL
+
+                    AND je.at >= b.start_at
+                    AND je.at < b.end_at
+
+                    AND (
+                        $5::integer IS NULL
+                        OR je.employee_id = $5
+                    )
+
+            ),
+
+            completed_work AS (
+
+                SELECT
+                    mechanic_id,
+
+                    COUNT(*)::int AS completed_bikes,
+
+                    COUNT(*) FILTER (
+                        WHERE job_type = 'quick_repair'
+                    )::int AS quick_repair,
+
+                    COUNT(*) FILTER (
+                        WHERE job_type = 'service'
+                    )::int AS service,
+
+                    COUNT(*) FILTER (
+                        WHERE job_type = 'warranty'
+                    )::int AS warranty,
+
+                    COUNT(*) FILTER (
+                        WHERE job_type = 'accidental'
+                    )::int AS accidental,
+
+                    COUNT(*) FILTER (
+                        WHERE job_type IS NULL
+                            OR job_type NOT IN (
+                                'quick_repair',
+                                'service',
+                                'warranty',
+                                'accidental'
+                            )
+                    )::int AS other
+
+                FROM completed_jobs
+
+                GROUP BY mechanic_id
+
+            ),
+
+            current_work AS (
+
+                SELECT
+                    mechanic_id,
+
+                    COUNT(*)::int AS current_on_bay
+
+                FROM ${DB_SCHEMA}.job_cards
+
+                WHERE company_id = $1
+                    AND branch_id = $2
+                    AND status = 'ON_BAY'
+                    AND exit_at IS NULL
+                    AND mechanic_id IS NOT NULL
+
+                    AND (
+                        $5::integer IS NULL
+                        OR mechanic_id = $5
+                    )
+
+                GROUP BY mechanic_id
+
+            ),
+
+            mechanic_scope AS (
+
+                SELECT id AS mechanic_id
+
+                FROM ${DB_SCHEMA}.employees
+
+                WHERE company_id = $1
+                    AND branch_id = $2
+                    AND role = 'mechanic'
+
+                UNION
+
+                SELECT mechanic_id
+                FROM completed_work
+
+                UNION
+
+                SELECT mechanic_id
+                FROM current_work
+
+            )
+
+            SELECT
+
+                e.id AS mechanic_id,
+
+                e.name AS mechanic_name,
+
+                e.is_active,
+
+                COALESCE(
+                    cw.completed_bikes, 0
+                )::int AS completed_bikes,
+
+                COALESCE(
+                    ow.current_on_bay, 0
+                )::int AS current_on_bay,
+
+                COALESCE(
+                    cw.quick_repair, 0
+                )::int AS quick_repair,
+
+                COALESCE(
+                    cw.service, 0
+                )::int AS service,
+
+                COALESCE(
+                    cw.warranty, 0
+                )::int AS warranty,
+
+                COALESCE(
+                    cw.accidental, 0
+                )::int AS accidental,
+
+                COALESCE(
+                    cw.other, 0
+                )::int AS other
+
+            FROM mechanic_scope ms
+
+            JOIN ${DB_SCHEMA}.employees e
+                ON e.id = ms.mechanic_id
+                AND e.company_id = $1
+
+            LEFT JOIN completed_work cw
+                ON cw.mechanic_id = e.id
+
+            LEFT JOIN current_work ow
+                ON ow.mechanic_id = e.id
+
+            WHERE (
+                $5::integer IS NULL
+                OR e.id = $5
+            )
+
+            ORDER BY
+                completed_bikes DESC,
+                e.name,
+                e.id
+
+        `, [
+            companyId,
+            branchId,
+            fromDate,
+            toDate,
+            mechanicId
+        ]);
+
+        // 9. Validate selected mechanic
+        if (mechanicId && !result.rowCount) {
+            fail(
+                404,
+                "Mechanic not found for this branch"
+            );
+        }
+
+        // 10. Calculate summary
+        const summary = result.rows.reduce(
+
+            (total, mechanic) => {
+
+                total.completed_bikes += mechanic.completed_bikes;
+                total.current_on_bay += mechanic.current_on_bay;
+                total.quick_repair += mechanic.quick_repair;
+                total.service += mechanic.service;
+                total.warranty += mechanic.warranty;
+                total.accidental += mechanic.accidental;
+                total.other += mechanic.other;
+
+                return total;
+            },
+
+            {
+                total_mechanics: result.rows.length,
+                completed_bikes: 0,
+                current_on_bay: 0,
+                quick_repair: 0,
+                service: 0,
+                warranty: 0,
+                accidental: 0,
+                other: 0
+            }
+        );
+
+        await client.query("COMMIT");
+
+        transactionStarted = false;
+
+        // 11. Return response
+        return res.status(200).json({
+
+            success: true,
+
+            message: "Mechanic performance fetched successfully",
+
+            company_id: companyId,
+
+            branch_id: branchId,
+
+            branch_name: branch.rows[0].name,
+
+            mechanic_id: mechanicId,
+
+            from_date: fromDate,
+
+            to_date: toDate,
+
+            summary,
+
+            data: result.rows
+
+        });
+
+    } catch (error) {
+
+        if (client && transactionStarted) {
+            await client.query("ROLLBACK")
+                .catch(console.error);
+        }
+
+        const status = error.status || 500;
+
+        if (status >= 500) {
+            console.error(
+                "Mechanic performance error:",
+                error
+            );
+        }
+
+        return res.status(status).json({
+
+            success: false,
+
+            message: status >= 500
+                ? "Failed to fetch mechanic performance"
+                : error.message
+
+        });
+
+    } finally {
+
+        client?.release();
+
+    }
+});
+
 // GET /api/jobs/report
 router.get("/report", async (req, res) => {
 
