@@ -23,6 +23,7 @@ export const PAGE_RULES = [
   ["/api/email-verification", G, G],
   ["/api/it", G, G], // the IT console checks IT membership itself
   ["/api/companies", G, ["sync"]], // listing and own company are general; changing a company is admin work
+  ["/api/branches", G, ["sync"]],
   ["/api/sync/health", G, G],
   ["/api/sync/active", G, G],
   ["/api/connector", G, ["sync"]], // generating a pairing key is admin work

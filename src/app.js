@@ -11,6 +11,10 @@ import {
   triggerProbe as triggerSupertokensProbe,
 } from "./config/supertokensFailover.js";
 import dbPool from "./db/index.js";
+
+import { verifySession } from "supertokens-node/recipe/session/framework/express/index.js";
+import { createBranchesRouter } from "./api/branches.routes.js";
+
 import { requireSessionOrApiKey } from "./middleware/sessionOrApiKey.middleware.js";
 import { requireCompanyAccess } from "./middleware/companyAccess.middleware.js";
 
@@ -446,6 +450,14 @@ app.use(
   "/api/companies",
   ...requireSessionAndCompany(),
   companies
+);
+
+app.use(
+  "/api/branches",
+  createBranchesRouter({
+    db: dbPool,
+    auth: verifySession()
+  })
 );
 
 /* =================================
