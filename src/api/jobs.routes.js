@@ -1579,16 +1579,45 @@ router.post("/:id/mechanic", async (req, res) => {
 
         }
 
-        // 9. Automatically find first available bay
+                // 9. Determine required bay type from job type
+
+        let requiredBayType;
+
+        switch (job.job_type) {
+
+            case "quick_repair":
+                requiredBayType = "quick_repair";
+                break;
+
+            case "service":
+                requiredBayType = "service";
+                break;
+
+            case "warranty":
+            case "accidental":
+                requiredBayType = "insurance_warranty";
+                break;
+
+            default:
+                fail(
+                    409,
+                    "Job must have a valid work type before bay allocation"
+                );
+        }
+
+        // Automatically find first available matching bay
         const bayResult = await client.query(`
 
-            SELECT sb.bay_code
+            SELECT
+                sb.bay_code,
+                sb.bay_type
 
             FROM ${DB_SCHEMA}.service_bays sb
 
             WHERE sb.company_id = $1
                 AND sb.branch_id = $2
                 AND sb.is_active = true
+                AND sb.bay_type = $3
 
                 AND NOT EXISTS (
 
@@ -1609,13 +1638,17 @@ router.post("/:id/mechanic", async (req, res) => {
 
             FOR UPDATE OF sb SKIP LOCKED
 
-        `, [companyId, branchId]);
+        `, [
+            companyId,
+            branchId,
+            requiredBayType
+        ]);
 
         if (!bayResult.rowCount) {
 
             fail(
                 409,
-                "No free service bay available. Please retry."
+                `No free service bay available for bay type: ${requiredBayType}`
             );
 
         }
@@ -1680,10 +1713,12 @@ router.post("/:id/mechanic", async (req, res) => {
 
             JSON.stringify({
 
-                mechanic_name: mechanic.name,
-                bay,
+    mechanic_name: mechanic.name,
+    bay,
+    job_type: job.job_type,
+    bay_type: requiredBayType,
 
-                attendance_source: mechanic.source,
+    attendance_source: mechanic.source,
 
                 is_manual_override:
                     mechanic.is_manual_override
