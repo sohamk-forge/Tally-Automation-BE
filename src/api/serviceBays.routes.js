@@ -205,5 +205,254 @@ export function createServiceBaysRouter({ db, auth }) {
         }
     });
 
+        // PATCH /api/service-bays/:id
+    router.patch("/:id", auth, async (req, res) => {
+
+        let client;
+
+        const fail = (status, message) => {
+            throw Object.assign(
+                new Error(message),
+                { status }
+            );
+        };
+
+        try {
+
+            const bayId = parseId(req.params.id);
+
+            const {
+                company_id,
+                branch_id,
+                bay_type
+            } = req.body || {};
+
+            const companyId = parseId(company_id);
+            const branchId = parseId(branch_id);
+
+            // 1. Validate IDs
+            if (!bayId || !companyId || !branchId) {
+
+                fail(
+                    400,
+                    "Valid bay id, company_id and branch_id are required"
+                );
+            }
+
+            // 2. Validate bay type
+            const allowedTypes = [
+                "quick_repair",
+                "service",
+                "insurance_warranty"
+            ];
+
+            if (
+                bay_type !== null &&
+                !allowedTypes.includes(bay_type)
+            ) {
+
+                fail(
+                    400,
+                    "Invalid bay_type. Allowed values are quick_repair, service, insurance_warranty or null"
+                );
+            }
+
+            // 3. Authenticate user
+            if (!req.session) {
+
+                fail(401, "Unauthenticated");
+            }
+
+            client = await db.connect();
+
+            await client.query(
+                "BEGIN ISOLATION LEVEL READ COMMITTED"
+            );
+
+            // 4. Validate company admin
+            const admin = await client.query(
+                `
+                SELECT 1
+
+                FROM ${DB_SCHEMA}.company_members cm
+
+                JOIN ${DB_SCHEMA}.users u
+                    ON u.id = cm.user_id
+
+                JOIN ${DB_SCHEMA}.companies c
+                    ON c.id = cm.company_id
+
+                WHERE u.supertokens_user_id = $1
+                    AND cm.company_id = $2
+                    AND cm.role = 'admin'
+                    AND cm.is_it_team = FALSE
+                    AND c.archived_at IS NULL
+
+                LIMIT 1
+                `,
+                [
+                    req.session.getUserId(),
+                    companyId
+                ]
+            );
+
+            if (!admin.rowCount) {
+
+                fail(
+                    403,
+                    "Only this company's admin can configure service bays"
+                );
+            }
+
+            // 5. Validate active branch
+            const branch = await client.query(
+                `
+                SELECT id
+                FROM ${DB_SCHEMA}.branches
+                WHERE company_id = $1
+                    AND id = $2
+                    AND is_active = TRUE
+                `,
+                [companyId, branchId]
+            );
+
+            if (!branch.rowCount) {
+
+                fail(
+                    400,
+                    "Invalid or inactive branch for this company"
+                );
+            }
+
+            // 6. Find and lock the service bay
+            const bayResult = await client.query(
+                `
+                SELECT
+                    id,
+                    bay_code,
+                    bay_type
+
+                FROM ${DB_SCHEMA}.service_bays
+
+                WHERE id = $1
+                    AND company_id = $2
+                    AND branch_id = $3
+                    AND is_active = TRUE
+
+                FOR UPDATE
+                `,
+                [
+                    bayId,
+                    companyId,
+                    branchId
+                ]
+            );
+
+            if (!bayResult.rowCount) {
+
+                fail(
+                    404,
+                    "Active service bay not found"
+                );
+            }
+
+            const bay = bayResult.rows[0];
+
+            // 7. Check if bay is currently busy
+            const busy = await client.query(
+                `
+                SELECT id
+
+                FROM ${DB_SCHEMA}.job_cards
+
+                WHERE company_id = $1
+                    AND branch_id = $2
+                    AND bay = $3
+                    AND status = 'ON_BAY'
+
+                LIMIT 1
+                `,
+                [
+                    companyId,
+                    branchId,
+                    bay.bay_code
+                ]
+            );
+
+            if (busy.rowCount) {
+
+                fail(
+                    409,
+                    "Bay is busy, so its use cannot change"
+                );
+            }
+
+            // 8. Update bay type
+            const updated = await client.query(
+                `
+                UPDATE ${DB_SCHEMA}.service_bays
+
+                SET
+                    bay_type = $1,
+                    updated_at = NOW()
+
+                WHERE id = $2
+                    AND company_id = $3
+                    AND branch_id = $4
+
+                RETURNING
+                    id AS bay_id,
+                    company_id,
+                    branch_id,
+                    bay_code,
+                    bay_type,
+                    is_active,
+                    updated_at
+                `,
+                [
+                    bay_type,
+                    bayId,
+                    companyId,
+                    branchId
+                ]
+            );
+
+            await client.query("COMMIT");
+
+            // 9. Return success
+            return res.status(200).json({
+                success: true,
+                message:
+                    "Service bay type updated successfully",
+                data: updated.rows[0]
+            });
+
+        } catch (error) {
+
+            if (client) {
+                await client.query("ROLLBACK")
+                    .catch(console.error);
+            }
+
+            if (!error.status) {
+                console.error(
+                    "[Configure Service Bay]",
+                    error
+                );
+            }
+
+            return res.status(error.status || 500).json({
+                success: false,
+                message: error.status
+                    ? error.message
+                    : "Failed to update service bay type"
+            });
+
+        } finally {
+
+            client?.release();
+        }
+    });
+
     return router;
 }

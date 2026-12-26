@@ -1870,6 +1870,8 @@ router.get("/bays", async (req, res) => {
 
                 sb.bay_code,
 
+                sb.bay_type,
+
                 CASE
                     WHEN jc.id IS NOT NULL THEN 'BUSY'
                     ELSE 'FREE'
